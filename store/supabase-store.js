@@ -151,7 +151,12 @@ function createSupabaseStore(supabaseUrl, serviceRoleKey, fetchImpl) {
     const rows = await rest(table, opts);
     return Array.isArray(rows) ? (rows[0] || null) : rows;
   }
-  function eq(v) { return 'eq.' + encodeURIComponent(String(v)); }
+  // JANGAN encodeURIComponent di sini: rest() sudah memakai URLSearchParams
+  // yang meng-encode nilai sekali. Encode ganda bikin filter email jadi
+  // 'eq.ujiapi%2540gmail.com' -> PostgREST mencari email berisi '%40'
+  // sehingga findUserByEmail SELALU null (login lokal tidak pernah bisa,
+  // cek duplikat register lolos sampai kena unique constraint DB).
+  function eq(v) { return 'eq.' + String(v); }
 
   function classifyClaimError(e, taskId) {
     const msg = String((e.body && e.body.message) || e.message || '');
