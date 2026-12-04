@@ -150,10 +150,20 @@ function hashPassword(password, salt) {
 
 // ---- broadcast SSE ----
 const sseClients = new Map(); // roomId -> Set<res>
+const bridgeSseClients = new Set(); // klien GET /api/bridge/events (worker koordinator)
 function broadcast(roomId, event) {
   const payload = JSON.stringify(event);
   for (const res of (sseClients.get(roomId) || [])) {
     try { res.write(`data: ${payload}\n\n`); } catch (_) { /* putus */ }
+  }
+  // Teruskan ke worker koordinator juga (SSE instan): event selalu membawa
+  // roomId di level atas supaya worker tahu room mana yang berubah tanpa
+  // mengurai isi message/task.
+  if (bridgeSseClients.size > 0) {
+    const bridgePayload = JSON.stringify({ ...event, roomId });
+    for (const res of bridgeSseClients) {
+      try { res.write(`data: ${bridgePayload}\n\n`); } catch (_) { /* putus */ }
+    }
   }
 }
 async function sysMsg(roomId, text) {
@@ -413,6 +423,23 @@ const server = http.createServer(async (req, res) => {
     // ---- bridge Muse (X-Muse-Bridge-Token, bukan Bearer) ----
     if (p.startsWith('/api/bridge/')) {
       if (!bridgeOk(req)) return sendJson(res, 401, { ok: false, error: 'bridge token tidak ada atau salah' });
+      // SSE instan untuk worker koordinator: GET /api/bridge/events
+      // (auth X-Muse-Bridge-Token, sama seperti endpoint bridge lain).
+      // Menerima SEMUA event broadcast (message, room_updated, task_*, ...)
+      // dari semua room — worker memakai ini sebagai pemicu siklus
+      // langsung; poll rooms-state tinggal jadi backstop.
+      if (p === '/api/bridge/events' && req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache',
+          Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
+        });
+        res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+        bridgeSseClients.add(res);
+        const drop = () => bridgeSseClients.delete(res);
+        req.on('close', drop);
+        res.on('error', drop);
+        return;
+      }
       if (p === '/api/bridge/pending' && req.method === 'GET') {
         const owner = url.searchParams.get('owner') || 'Muse';
         const tasks = await store.listBridgePending(owner);
