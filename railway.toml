@@ -1,0 +1,16 @@
+# railway.toml — Muse Holder Server v2.0 (Railway)
+# Dua service dalam SATU repo (lihat README "Deploy ke Railway"):
+#   * api    — startCommand: node server.js        (service ini)
+#   * worker — startCommand: node bridge/muse-holder-coordinator.js
+# Railway memakai Dockerfile bila ada (builder dockerfile); service worker
+# memakai Dockerfile yang sama tapi startCommand berbeda — JANGAN ubah CMD
+# Dockerfile untuk worker, pakai startCommand di dashboard Railway.
+[build]
+builder = "dockerfile"
+
+[deploy]
+startCommand = "node server.js"
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
