@@ -62,11 +62,15 @@ create table if not exists rooms (
   code text unique,
   members jsonb not null default '[]'::jsonb,
   agents jsonb not null default '[]'::jsonb,
+  -- Moderator utama room: nama agent di room itu, atau NULL = slot kosong
+  -- (ketua proyek memilih satu akun Muse-nya; default kosong).
+  moderator text,
   created_at timestamptz not null default now()
 );
 alter table rooms add column if not exists code text;
 alter table rooms add column if not exists members jsonb not null default '[]'::jsonb;
 alter table rooms add column if not exists agents jsonb not null default '[]'::jsonb;
+alter table rooms add column if not exists moderator text;
 create unique index if not exists rooms_code_idx on rooms (code) where code is not null;
 
 create table if not exists messages (

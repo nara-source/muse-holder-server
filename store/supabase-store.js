@@ -45,6 +45,7 @@ const mapRoom = (r) => r && {
   ownerId: r.owner_id, code: r.code || null,
   members: Array.isArray(r.members) ? r.members : [],
   agents: Array.isArray(r.agents) ? r.agents : [],
+  moderator: r.moderator || null,
   createdAt: r.created_at,
 };
 const mapMessage = (r) => r && {
@@ -88,6 +89,7 @@ function toRoomRow(r) {
     owner_id: r.ownerId || null, code: r.code || null,
     members: Array.isArray(r.members) ? r.members : [],
     agents: Array.isArray(r.agents) ? r.agents : [],
+    moderator: r.moderator ?? null,
     created_at: r.createdAt,
   };
 }
@@ -277,6 +279,12 @@ function createSupabaseStore(supabaseUrl, serviceRoleKey, fetchImpl) {
       return mapRoom(await one('rooms', {
         method: 'PATCH', filter: { id: eq(roomId) },
         body: { agents }, prefer: 'return=representation',
+      }));
+    },
+    async updateRoomModerator(roomId, moderator) {
+      return mapRoom(await one('rooms', {
+        method: 'PATCH', filter: { id: eq(roomId) },
+        body: { moderator: moderator ?? null }, prefer: 'return=representation',
       }));
     },
     async updateRoomMembers(roomId, members) {

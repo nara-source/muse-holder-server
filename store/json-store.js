@@ -31,6 +31,7 @@ function createJsonStore() {
     }
     if (!Array.isArray(r.members)) { r.members = r.ownerId ? [r.ownerId] : []; backfilled = true; }
     if (!r.code) { r.code = null; backfilled = true; }
+    if (!('moderator' in r)) { r.moderator = null; backfilled = true; }
   }
   if (backfilled) save();
   function save() {
@@ -87,6 +88,13 @@ function createJsonStore() {
       const r = db.rooms.find((x) => x.id === roomId);
       if (!r) return null;
       r.agents = agents;
+      save();
+      return r;
+    },
+    async updateRoomModerator(roomId, moderator) {
+      const r = db.rooms.find((x) => x.id === roomId);
+      if (!r) return null;
+      r.moderator = moderator ?? null;
       save();
       return r;
     },
