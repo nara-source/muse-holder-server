@@ -95,6 +95,21 @@ function buildAgents(input) {
 function agentNames(room) {
   return (room.agents || []).map((a) => a.name);
 }
+// Moderator utama room: nama agent di room itu, atau null (slot kosong —
+// default). Ketua proyek memilih satu akun Muse-nya jadi moderator;
+// akun itu tetap memegang tugas moderator (koordinasi), agent lain
+// tetap agent biasa. Validasi: kalau diisi harus sama dengan salah satu
+// nama agent di room, kalau tidak -> throw (pemanggil jadi 400).
+function normalizeModerator(input, agents) {
+  if (input === undefined || input === null) return null;
+  const name = String(input).trim();
+  if (!name) return null;
+  const names = (agents || []).map((a) => a.name);
+  if (!names.includes(name)) {
+    throw new Error('moderator harus salah satu agent di ruangan ini (' + (names.join(', ') || '(belum ada agent)') + ')');
+  }
+  return name;
+}
 function claimOwnerError(room, owner, loginName) {
   if (!owner) return 'owner wajib diisi';
   if (agentNames(room).includes(owner)) return null;
@@ -558,18 +573,36 @@ const server = http.createServer(async (req, res) => {
         for (const r of clean.rooms) {
           const existing = await store.findRoom(r.id);
           if (!existing) {
+            const agents = Array.isArray(r.agents) ? r.agents : defaultAgents();
+            let moderator;
+            try { moderator = normalizeModerator(r.moderator, agents); } catch (e) {
+              return sendJson(res, 400, { ok: false, error: e.message });
+            }
             const room = {
               id: r.id, name: String(r.name || 'Ruangan').trim(),
               description: String(r.description || ''),
               ownerId: r.ownerId || user.id,
               code: r.code || await genUniqueRoomCode(),
               members: Array.from(new Set([...(r.members || []), user.id])),
-              agents: Array.isArray(r.agents) ? r.agents : defaultAgents(),
+              agents, moderator,
               createdAt: r.createdAt || nowIso(),
             };
             await store.createRoom(room);
-          } else if (!(existing.members || []).includes(user.id)) {
-            await store.updateRoomMembers(existing.id, [...(existing.members || []), user.id]);
+          } else {
+            if (!(existing.members || []).includes(user.id)) {
+              await store.updateRoomMembers(existing.id, [...(existing.members || []), user.id]);
+            }
+            // Sync membawa moderator (termasuk null = kosongkan): hanya
+            // pemilik room yang boleh mengubahnya; anggota biasa diabaikan.
+            if (r.moderator !== undefined && existing.ownerId === user.id) {
+              let moderator;
+              try { moderator = normalizeModerator(r.moderator, existing.agents); } catch (e) {
+                return sendJson(res, 400, { ok: false, error: e.message });
+              }
+              if ((existing.moderator || null) !== moderator) {
+                await store.updateRoomModerator(existing.id, moderator);
+              }
+            }
           }
         }
         for (const m of clean.messages) {
@@ -642,11 +675,15 @@ const server = http.createServer(async (req, res) => {
         try { agents = buildAgents(b.agents); } catch (e) {
           return sendJson(res, 400, { ok: false, error: e.message });
         }
+        let moderator;
+        try { moderator = normalizeModerator(b.moderator, agents); } catch (e) {
+          return sendJson(res, 400, { ok: false, error: e.message });
+        }
         const r = {
           id: uid('room'), name: String(b.name).trim(),
           description: String(b.description || ''), ownerId: user.id,
           code: await genUniqueRoomCode(), members: [user.id],
-          agents, createdAt: nowIso(),
+          agents, moderator, createdAt: nowIso(),
         };
         await store.createRoom(r);
         broadcast(r.id, { type: 'room_created', room: r });
@@ -665,6 +702,26 @@ const server = http.createServer(async (req, res) => {
           ok: true, room, maxAgentsPerRoom: MAX_AGENTS_PER_ROOM,
           counts: await store.roomCounts(roomId),
         });
+      }
+
+      // POST /api/rooms/:id/moderator {name: string|null} — set/ganti/hapus
+      // moderator utama room. Hanya pemilik room (ownerId) yang boleh.
+      // Validasi: name harus salah satu agent di room, atau null/kosong
+      // untuk mengosongkan slot. Endpoint lain tidak punya cek owner
+      // (pola lama: auth + room ada); endpoint ini sengaja lebih ketat
+      // karena moderator menentukan siapa yang memegang koordinasi room.
+      if (rest === '/moderator' && req.method === 'POST') {
+        if (room.ownerId !== user.id) {
+          return sendJson(res, 403, { ok: false, error: 'hanya pemilik room yang boleh mengubah moderator' });
+        }
+        const b = await readBody(req);
+        let moderator;
+        try { moderator = normalizeModerator(b.name, room.agents); } catch (e) {
+          return sendJson(res, 400, { ok: false, error: e.message });
+        }
+        const updated = await store.updateRoomModerator(roomId, moderator);
+        broadcast(roomId, { type: 'room_updated', room: updated });
+        return sendJson(res, 200, { ok: true, room: updated });
       }
 
       // SSE: GET /api/rooms/:id/events
