@@ -223,3 +223,257 @@ test('prompt-template: file hilang / rusak -> template bawaan, source builtin', 
   assert.equal(good.source, 'file');
   assert.equal(good.template.version, 1);
 });
+
+// ---- 6. Tautan agent per-room / halaman ruang (server 2.3.0) ----
+const {
+  AGENT_LINK_TTL_SEC, MAX_AGENT_MESSAGE_CHARS,
+  signAgentRoomToken, verifyAgentRoomToken, authorizeAgentRoomPayload,
+  validateAgentMessageText, renderAgentRoomPage, renderAgentRoomErrorPage,
+} = require('../lib/agent-room');
+
+const AGENT_ROOM = {
+  id: 'room-1', name: 'Ruang <Uji>', ownerId: 'user-1', members: ['user-1', 'user-2'],
+  agents: [{ id: 'a1', name: 'Sarah' }, { id: 'a2', name: 'Muse' }],
+};
+
+test('agent-room token: terikat room+agent+holder, TTL 60 menit', () => {
+  const nowSec = 1_800_000_000;
+  const { token, payload, expiresAt } = signAgentRoomToken(
+    { roomId: 'room-1', agentName: 'Sarah', userId: 'user-1' }, 'secret-server', { nowSec });
+  assert.equal(AGENT_LINK_TTL_SEC, 3600);
+  assert.equal(payload.exp - payload.iat, 3600);
+  assert.equal(expiresAt, new Date((nowSec + 3600) * 1000).toISOString());
+  assert.ok(payload.nonce);
+  const got = verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 60 });
+  assert.equal(got.roomId, 'room-1');
+  assert.equal(got.agentName, 'Sarah');
+  assert.equal(got.userId, 'user-1');
+  assert.equal(authorizeAgentRoomPayload(got, AGENT_ROOM), true);
+  // Room lain / agent bukan anggota / holder bukan owner-member ditolak.
+  assert.equal(authorizeAgentRoomPayload(got, { ...AGENT_ROOM, id: 'room-2' }), false);
+  assert.equal(authorizeAgentRoomPayload(got, { ...AGENT_ROOM, agents: [{ name: 'Muse' }] }), false);
+  assert.equal(authorizeAgentRoomPayload(got, { ...AGENT_ROOM, ownerId: 'user-9', members: ['user-9'] }), false);
+  // Member (bukan owner) tetap boleh.
+  const member = signAgentRoomToken(
+    { roomId: 'room-1', agentName: 'Sarah', userId: 'user-2' }, 'secret-server', { nowSec });
+  assert.equal(authorizeAgentRoomPayload(
+    verifyAgentRoomToken(member.token, 'secret-server', { nowSec }), AGENT_ROOM), true);
+});
+
+test('agent-room token: tamper / secret salah / kedaluwarsa ditolak', () => {
+  const nowSec = 1_800_000_000;
+  const { token } = signAgentRoomToken(
+    { roomId: 'room-1', agentName: 'Sarah', userId: 'user-1' }, 'secret-server', { nowSec });
+  const parts = token.split('.');
+  const first = parts[1][0] === 'A' ? 'B' : 'A';
+  assert.equal(verifyAgentRoomToken(
+    parts[0] + '.' + first + parts[1].slice(1) + '.' + parts[2], 'secret-server', { nowSec }), null);
+  assert.equal(verifyAgentRoomToken(token, 'secret-lain', { nowSec }), null);
+  assert.equal(verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 3600 }), null);
+  assert.equal(verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 3599 }).agentName, 'Sarah');
+  assert.equal(verifyAgentRoomToken('', 'secret-server', { nowSec }), null);
+  assert.equal(verifyAgentRoomToken('bukan.token', 'secret-server', { nowSec }), null);
+  assert.equal(verifyAgentRoomToken(null, 'secret-server', { nowSec }), null);
+});
+
+test('agent-room render: balon terpisah + escape + lampiran + form', () => {
+  const html = renderAgentRoomPage({
+    room: AGENT_ROOM, agentName: 'Sarah', token: 'tok en/1',
+    messages: [
+      { id: 'm1', sender: 'Fikri <b>', text: 'halo <script>alert(1)</script>\nbaris dua', ts: '2026-12-06T00:00:00Z' },
+      {
+        id: 'm2', sender: 'Sarah', text: 'ini gambar', ts: '2026-12-06T00:01:00Z',
+        attachment: { kind: 'image', name: 'foto "x".png', mime: 'image/png', url: '/api/rooms/room-1/attachments/att_1-foto.png' },
+      },
+      {
+        id: 'm3', sender: 'Muse', text: '', ts: '2026-12-06T00:02:00Z',
+        attachment: { kind: 'file', name: 'catatan.pdf', mime: 'application/pdf', url: '/api/rooms/room-1/attachments/att_2-catatan.pdf' },
+      },
+      {
+        id: 'm4', sender: 'Jahat', text: 'klik', ts: '2026-12-06T00:03:00Z',
+        attachment: { kind: 'file', name: 'jahat', mime: 'text/html', url: 'javascript:alert(1)' },
+      },
+    ],
+  });
+  assert.equal((html.match(/<article class="msg">/g) || []).length, 4);
+  assert.ok(html.includes('<title>Ruang &lt;Uji&gt;</title>'));
+  assert.ok(html.includes('Fikri &lt;b&gt;'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;<br>baris dua'));
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  assert.ok(html.includes('<img src="/api/rooms/room-1/attachments/att_1-foto.png"'));
+  assert.ok(html.includes('<a href="/api/rooms/room-1/attachments/att_2-catatan.pdf">catatan.pdf</a>'));
+  assert.ok(!html.includes('javascript:alert(1)'));
+  assert.ok(html.includes('action="/room/room-1/messages?token=tok%20en%2F1"'));
+  assert.ok(html.includes('<textarea id="text" name="text"'));
+  // Halaman error tidak membawa data room.
+  const err = renderAgentRoomErrorPage();
+  assert.ok(!err.includes('Ruang'));
+  assert.ok(err.includes('kedaluwarsa'));
+});
+
+test('agent-room teks: kosong / DIAM / SILENCE / terlalu panjang ditolak', () => {
+  for (const bad of ['', '   ', 'DIAM', 'diam', ' Silence ', 'SILENCE', null, undefined]) {
+    assert.equal(validateAgentMessageText(bad).ok, false, JSON.stringify(bad));
+  }
+  assert.deepEqual(validateAgentMessageText('  halo room  '), { ok: true, text: 'halo room' });
+  assert.equal(validateAgentMessageText('DIAM ya, bahas dulu').ok, true);
+  assert.equal(validateAgentMessageText('x'.repeat(MAX_AGENT_MESSAGE_CHARS)).ok, true);
+  assert.equal(validateAgentMessageText('x'.repeat(MAX_AGENT_MESSAGE_CHARS + 1)).ok, false);
+});
+
+// Integrasi HTTP lokal: server disalin ke folder sementara (store json
+// sementara di sana) — data/data.json asli TIDAK disentuh.
+test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async () => {
+  const os = require('node:os');
+  const net = require('node:net');
+  const { spawn } = require('node:child_process');
+  const src = path.join(__dirname, '..');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-holder-agent-room-'));
+  for (const f of ['server.js', 'package.json', 'prompt-template.json']) {
+    fs.copyFileSync(path.join(src, f), path.join(tmp, f));
+  }
+  for (const d of ['lib', 'store', 'public']) {
+    fs.cpSync(path.join(src, d), path.join(tmp, d), { recursive: true });
+  }
+  const port = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+    s.on('error', reject);
+  });
+  const base = 'http://127.0.0.1:' + port;
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: tmp,
+    env: {
+      ...process.env, PORT: String(port), HOST: '127.0.0.1',
+      HOLDER_STORE: 'json', JWT_SECRET: 'secret-test-agent-room',
+      HOLDER_BRIDGE_TOKEN: 'bridge-test',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let childLog = '';
+  child.stdout.on('data', (c) => { childLog += c; });
+  child.stderr.on('data', (c) => { childLog += c; });
+  const json = async (method, urlPath, body, headers) => {
+    const res = await fetch(base + urlPath, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(headers || {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'manual',
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) { /* HTML */ }
+    return { status: res.status, headers: res.headers, text, data };
+  };
+  try {
+    let health = null;
+    for (let i = 0; i < 50 && !health; i++) {
+      try {
+        const r = await json('GET', '/health');
+        if (r.status === 200) health = r.data;
+      } catch (_) { /* belum naik */ }
+      if (!health) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(health, 'server test tidak naik: ' + childLog);
+    assert.equal(health.version, '2.3.0');
+
+    const reg = await json('POST', '/api/auth/register',
+      { name: 'Holder Uji', email: 'holder@uji.id', password: 'sandi-uji' });
+    assert.equal(reg.status, 201);
+    const auth = { Authorization: 'Bearer ' + reg.data.token };
+    const reg2 = await json('POST', '/api/auth/register',
+      { name: 'Orang Lain', email: 'lain@uji.id', password: 'sandi-uji' });
+    const auth2 = { Authorization: 'Bearer ' + reg2.data.token };
+
+    const roomRes = await json('POST', '/api/rooms', {
+      name: 'Ruang HTTP <Uji>',
+      agents: [{ name: 'Muse' }, { name: 'Sarah', role: 'Riset' }],
+    }, auth);
+    assert.equal(roomRes.status, 201);
+    const roomId = roomRes.data.room.id;
+
+    // Tanpa login 401, bukan member 403, agent tak ada / nama tak persis 400.
+    assert.equal((await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'Sarah' })).status, 401);
+    assert.equal((await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'Sarah' }, auth2)).status, 403);
+    assert.equal((await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'Budi' }, auth)).status, 400);
+    assert.equal((await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'sarah' }, auth)).status, 400);
+
+    const link = await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'Sarah' }, auth);
+    assert.equal(link.status, 201);
+    assert.equal(link.data.ok, true);
+    assert.equal(link.data.agentName, 'Sarah');
+    assert.equal(link.data.roomId, roomId);
+    assert.ok(link.data.path.startsWith('/room/' + roomId + '?token=v1.'));
+    assert.equal(link.data.url, base + link.data.path);
+    const ttlMs = Date.parse(link.data.expiresAt) - Date.now();
+    assert.ok(ttlMs > 59 * 60 * 1000 && ttlMs <= 60 * 60 * 1000, 'TTL ~60 menit: ' + ttlMs);
+    assert.ok(!link.text.includes(reg.data.token), 'kredensial holder tidak boleh bocor');
+    const token = new URL(link.data.url).searchParams.get('token');
+
+    // x-forwarded-proto/host dihormati untuk URL absolut.
+    const fwd = await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'Sarah' },
+      { ...auth, 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'holder.example.id' });
+    assert.ok(fwd.data.url.startsWith('https://holder.example.id/room/' + roomId + '?token='));
+
+    // Pesan awal dari holder, lalu halaman HTML agent.
+    await json('POST', `/api/rooms/${roomId}/messages`,
+      { sender: 'Holder Uji', text: 'halo <b>Sarah</b>' }, auth);
+    const page = await json('GET', link.data.path);
+    assert.equal(page.status, 200);
+    assert.ok(page.text.includes('Ruang HTTP &lt;Uji&gt;'));
+    assert.ok(page.text.includes('halo &lt;b&gt;Sarah&lt;/b&gt;'));
+    assert.ok(page.text.includes('<article class="msg">'));
+    assert.ok(page.text.includes(`action="/room/${roomId}/messages?token=`));
+
+    // Token salah -> 401 tanpa data room; room tak cocok -> 401.
+    const badPage = await json('GET', `/room/${roomId}?token=v1.salah.salah`);
+    assert.equal(badPage.status, 401);
+    assert.ok(!badPage.text.includes('Ruang HTTP'));
+    assert.equal((await json('GET', `/room/room-lain?token=${encodeURIComponent(token)}`)).status, 401);
+
+    // JSON API: baca, kirim (sender body diabaikan), header token.
+    const read = await json('GET', `/api/agent-room?token=${encodeURIComponent(token)}`);
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.data.room, { id: roomId, name: 'Ruang HTTP <Uji>' });
+    assert.equal(read.data.agentName, 'Sarah');
+    assert.equal(read.data.messages.length, 1);
+    const sent = await json('POST', `/api/agent-room/messages?token=${encodeURIComponent(token)}`,
+      { text: 'siap, saya cek', sender: 'Penipu' });
+    assert.equal(sent.status, 201);
+    assert.equal(sent.data.message.sender, 'Sarah');
+    assert.equal(sent.data.message.kind, 'chat');
+    const viaHeader = await json('GET', '/api/agent-room', undefined,
+      { 'X-Agent-Room-Token': token });
+    assert.equal(viaHeader.status, 200);
+    assert.equal(viaHeader.data.messages.length, 2);
+    assert.equal((await json('GET', '/api/agent-room?token=salah')).status, 401);
+
+    // DIAM/kosong ditolak 400 dan tidak masuk room.
+    for (const text of ['', '  ', 'DIAM', 'silence']) {
+      assert.equal((await json('POST',
+        `/api/agent-room/messages?token=${encodeURIComponent(token)}`, { text })).status, 400);
+    }
+
+    // Form HTML: POST -> 303 kembali halaman; pesan masuk sebagai Sarah.
+    const formRes = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ text: 'dari form halaman' }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(formRes.status, 303);
+    assert.equal(formRes.headers.get('location'), link.data.path);
+    const after = await json('GET', '/api/agent-room', undefined, { 'X-Agent-Room-Token': token });
+    assert.equal(after.data.messages.length, 3);
+    assert.equal(after.data.messages[2].sender, 'Sarah');
+    assert.equal(after.data.messages[2].text, 'dari form halaman');
+  } finally {
+    child.kill('SIGTERM');
+    await Promise.race([
+      new Promise((r) => child.once('exit', r)),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]);
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
