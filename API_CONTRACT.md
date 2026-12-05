@@ -128,6 +128,10 @@ itu -> **400**; rebutan -> **409** atomik.
 - `GET /api/accounts` (Bearer) -> akun Muse milik user.
 - `DELETE /api/accounts/:id` (Bearer) -> hapus akun Muse milik user.
 
+## Template prompt relay (BARU v2.8 — prompt sebagai DATA, bukan string di APK)
+
+- `GET /api/prompt-template` (publik, tanpa auth) -> `{ok, template, source}`. Template HANYA mengatur cara pesan room digabungkan menjadi transkrip: `lineFormat` (`{sender}: {text}`), `separator`, `contextMessages` (1..20), `attachmentFormat` (`[Lampiran: {name} — {url}]`), `attachmentPendingFormat`. Dibaca dari `prompt-template.json` di repo (validasi di `lib/prompt-template.js`); bila file hilang/rusak/tidak lolos validasi, template bawaan yang aman dikembalikan (`source: "builtin"`). Validasi menolak template yang literalnya mengandung huruf/kata instruksi — template TIDAK BOLEH menambah pesan sistem ke prompt relay (relay harus DIAM, hanya mengantarkan transkrip pesan room). Aplikasi mengambil ini saat start + berkala, cache lokal; bila server tidak terjangkau, aplikasi memakai template bawaan.
+
 ## Bridge Muse (inti produk)
 
 - Token bridge: env `HOLDER_BRIDGE_TOKEN`, bila kosong dibuat random & disimpan di `data/.bridge-token` (0600). JANGAN tampilkan token di UI.

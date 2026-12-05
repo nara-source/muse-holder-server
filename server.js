@@ -38,6 +38,9 @@ const crypto = require('crypto');
 const { createStore } = require('./store');
 const { signJwt, verifyJwt, verifyGoogleIdToken } = require('./lib/auth');
 const { sanitizeSyncPayload, mergeSync } = require('./lib/sync');
+// v2.8 — template prompt relay sebagai DATA (bukan string di APK):
+// dibaca dari prompt-template.json, disajikan publik.
+const { loadPromptTemplate } = require('./lib/prompt-template');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -49,7 +52,7 @@ const KB_DIR = path.join(DATA_DIR, 'kb');
 // /api/rooms/:id/attachments/<file> yang berisi uid acak.
 const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -407,6 +410,23 @@ const server = http.createServer(async (req, res) => {
         rooms: c.rooms, messages: c.messages,
         tasks: c.tasks, users: c.users,
       });
+    }
+
+    // v2.8 — template prompt relay sebagai DATA (publik, tanpa auth):
+    // GET /api/prompt-template -> {ok, template, source}. Template
+    // HANYA mengatur cara pesan room digabungkan menjadi transkrip
+    // (format baris, pemisah, jumlah konteks, format lampiran) — TIDAK
+    // BOLEH menambah kata-kata instruksi (divalidasi di
+    // lib/prompt-template.js; bila file hilang/rusak/tidak valid,
+    // template bawaan yang aman dikembalikan, source 'builtin').
+    // Aplikasi mengambil ini saat start + berkala, lalu cache lokal;
+    // bila server tidak terjangkau, aplikasi memakai template bawaan
+    // (relay tidak boleh mati karena template gagal diambil).
+    if (p === '/api/prompt-template' && req.method === 'GET') {
+      const { template, source } = loadPromptTemplate(
+        path.join(DIR, 'prompt-template.json')
+      );
+      return sendJson(res, 200, { ok: true, template, source });
     }
 
     // ---- auth Google (publik) ----
