@@ -41,6 +41,15 @@ const { sanitizeSyncPayload, mergeSync } = require('./lib/sync');
 // v2.8 — template prompt relay sebagai DATA (bukan string di APK):
 // dibaca dari prompt-template.json, disajikan publik.
 const { loadPromptTemplate } = require('./lib/prompt-template');
+// halaman ruang app 3.2.1 / server 2.3.0 — tautan agent per-room (60 menit): holder
+// membuat tautan untuk satu agent; agent membaca/mengirim pesan lewat
+// halaman HTML /room/:id atau JSON /api/agent-room, tanpa kredensial
+// holder. Logika token/render murni di lib/agent-room.js.
+const {
+  signAgentRoomToken, verifyAgentRoomToken, authorizeAgentRoomPayload,
+  validateAgentMessageText, renderAgentRoomPage, renderAgentRoomErrorPage,
+  buildAgentRoomPath,
+} = require('./lib/agent-room');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -52,7 +61,7 @@ const KB_DIR = path.join(DATA_DIR, 'kb');
 // /api/rooms/:id/attachments/<file> yang berisi uid acak.
 const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -266,6 +275,73 @@ function issueJwt(u) {
 }
 function bridgeOk(req) {
   return req.headers['x-muse-bridge-token'] === BRIDGE_TOKEN;
+}
+
+// ---- tautan agent per-room (halaman ruang) ----
+// Secret token tautan: JWT_SECRET, fallback BRIDGE_TOKEN (selalu ada:
+// env HOLDER_BRIDGE_TOKEN atau file data/.bridge-token). Domain
+// separation di lib/agent-room.js membuat token ini tidak bisa dipakai
+// sebagai JWT holder / bridge token dan sebaliknya.
+function agentLinkSecret() {
+  return JWT_SECRET || BRIDGE_TOKEN;
+}
+function sendHtml(res, code, html) {
+  res.writeHead(code, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    // Token ada di URL: jangan cache, jangan bocorkan lewat Referer.
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; img-src 'self' https:; "
+      + "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  });
+  res.end(html);
+}
+// Origin publik untuk URL absolut tautan: hormati x-forwarded-proto/host
+// (Railway) tapi validasi ketat — hanya http/https + host berbentuk
+// hostname[:port] / [ipv6][:port], tanpa userinfo/path/spasi.
+function requestOrigin(req) {
+  const first = (v) => String(v || '').split(',')[0].trim();
+  let proto = first(req.headers['x-forwarded-proto']).toLowerCase();
+  if (proto !== 'http' && proto !== 'https') {
+    proto = req.socket && req.socket.encrypted ? 'https' : 'http';
+  }
+  const hostOk = (h) => /^[A-Za-z0-9.\-]+(:\d{1,5})?$/.test(h)
+    || /^\[[0-9A-Fa-f:]+\](:\d{1,5})?$/.test(h);
+  let host = first(req.headers['x-forwarded-host']);
+  if (!hostOk(host)) host = first(req.headers.host);
+  if (!hostOk(host)) host = 'localhost:' + PORT;
+  return proto + '://' + host;
+}
+function agentRoomTokenFrom(req, url) {
+  const header = req.headers['x-agent-room-token'];
+  if (typeof header === 'string' && header.trim()) return header.trim();
+  return url.searchParams.get('token') || '';
+}
+// Verifikasi token + cek ulang keadaan room terkini. Mengembalikan
+// {payload, room} atau null (pemanggil menjawab 401 tanpa data room).
+async function resolveAgentRoom(req, url, expectedRoomId) {
+  const payload = verifyAgentRoomToken(agentRoomTokenFrom(req, url), agentLinkSecret());
+  if (!payload) return null;
+  if (expectedRoomId !== undefined && payload.roomId !== expectedRoomId) return null;
+  const room = await store.findRoom(payload.roomId);
+  if (!authorizeAgentRoomPayload(payload, room)) return null;
+  return { payload, room };
+}
+// Kirim pesan sebagai agent dari token (sender body SELALU diabaikan).
+// Mengembalikan {message} atau {error} untuk teks yang ditolak.
+async function createAgentRoomMessage(payload, rawText) {
+  const v = validateAgentMessageText(rawText);
+  if (!v.ok) return { error: v.error };
+  const msg = {
+    id: uid('msg'), roomId: payload.roomId, sender: payload.agentName,
+    text: v.text, ts: nowIso(), kind: 'chat', attachment: null,
+  };
+  const stored = await store.createMessage(msg);
+  const message = stored || msg;
+  broadcast(payload.roomId, { type: 'message', message });
+  return { message };
 }
 async function roomOr404(res, id) {
   const r = await store.findRoom(id);
@@ -624,6 +700,74 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
 
+    // ---- tautan agent per-room (halaman ruang): halaman HTML + JSON API ----
+    // Auth = token tautan 60 menit (?token= atau header
+    // X-Agent-Room-Token), terikat roomId+agentName+userId holder.
+    // Token salah/kedaluwarsa/room tak cocok/agent atau holder bukan
+    // lagi anggota -> 401 TANPA data room.
+    if (p === '/api/agent-room' && req.method === 'GET') {
+      const ctx = await resolveAgentRoom(req, url);
+      if (!ctx) return sendJson(res, 401, { ok: false, error: 'tautan agent tidak valid atau sudah kedaluwarsa' });
+      const limit = Math.min(parseInt(url.searchParams.get('limit') || '200', 10) || 200, 500);
+      const messages = await store.listMessages(ctx.room.id, limit);
+      return sendJson(res, 200, {
+        ok: true,
+        room: { id: ctx.room.id, name: ctx.room.name },
+        agentName: ctx.payload.agentName,
+        messages,
+      });
+    }
+    if (p === '/api/agent-room/messages' && req.method === 'POST') {
+      const ctx = await resolveAgentRoom(req, url);
+      if (!ctx) return sendJson(res, 401, { ok: false, error: 'tautan agent tidak valid atau sudah kedaluwarsa' });
+      const b = await readBody(req);
+      // sender dari body diabaikan — pengirim selalu agentName token.
+      const out = await createAgentRoomMessage(ctx.payload, b.text);
+      if (out.error) return sendJson(res, 400, { ok: false, error: out.error });
+      return sendJson(res, 201, { ok: true, message: out.message });
+    }
+    const agentPage = p.match(/^\/room\/([^/]+)$/);
+    if (agentPage && req.method === 'GET') {
+      const roomId = decodeURIComponent(agentPage[1]);
+      const ctx = await resolveAgentRoom(req, url, roomId);
+      if (!ctx) return sendHtml(res, 401, renderAgentRoomErrorPage());
+      const messages = await store.listMessages(ctx.room.id, 200);
+      return sendHtml(res, 200, renderAgentRoomPage({
+        room: ctx.room,
+        agentName: ctx.payload.agentName,
+        messages,
+        token: agentRoomTokenFrom(req, url),
+      }));
+    }
+    const agentForm = p.match(/^\/room\/([^/]+)\/messages$/);
+    if (agentForm && req.method === 'POST') {
+      const roomId = decodeURIComponent(agentForm[1]);
+      const ctx = await resolveAgentRoom(req, url, roomId);
+      if (!ctx) return sendHtml(res, 401, renderAgentRoomErrorPage());
+      let raw;
+      try {
+        raw = await readRawBody(req, 128 * 1024);
+      } catch (e) {
+        if (e.code === 'TOO_BIG') {
+          return sendHtml(res, 413, renderAgentRoomErrorPage(
+            'Pesan terlalu panjang.', buildAgentRoomPath(roomId, agentRoomTokenFrom(req, url))));
+        }
+        throw e;
+      }
+      const form = new URLSearchParams(raw.toString('utf8'));
+      const out = await createAgentRoomMessage(ctx.payload, form.get('text'));
+      if (out.error) {
+        return sendHtml(res, 400, renderAgentRoomErrorPage(
+          out.error, buildAgentRoomPath(roomId, agentRoomTokenFrom(req, url))));
+      }
+      res.writeHead(303, {
+        Location: buildAgentRoomPath(roomId, agentRoomTokenFrom(req, url)),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      });
+      return res.end();
+    }
+
     // ---- unduh lampiran room (PUBLIK lewat URL yang tidak bisa ditebak) ----
     // GET /api/rooms/:id/attachments/:file — TANPA Bearer: agent Muse
     // hanya menerima URL teks di prompt relay dan harus bisa membuka
@@ -804,6 +948,36 @@ const server = http.createServer(async (req, res) => {
       const rest = m[2] || '';
       const room = await roomOr404(res, roomId);
       if (!room) return;
+
+      // POST /api/rooms/:id/agent-link {agentName} — buat tautan agent
+      // 60 menit (halaman ruang). Hanya owner/member room; agentName harus nama
+      // persis salah satu room.agents. Respons tidak membawa kredensial
+      // holder — hanya token tautan terikat room+agent+holder.
+      if (rest === '/agent-link' && req.method === 'POST') {
+        if (room.ownerId !== user.id && !(room.members || []).includes(user.id)) {
+          return sendJson(res, 403, { ok: false, error: 'hanya owner/member room yang boleh membuat tautan agent' });
+        }
+        const b = await readBody(req);
+        const agentName = typeof b.agentName === 'string' ? b.agentName : '';
+        if (!agentName) return sendJson(res, 400, { ok: false, error: 'agentName wajib diisi' });
+        if (!agentNames(room).includes(agentName)) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'agent "' + agentName + '" tidak ada di ruangan ini (agent: ' + agentNames(room).join(', ') + ')',
+          });
+        }
+        const { token, expiresAt } = signAgentRoomToken(
+          { roomId: room.id, agentName, userId: user.id }, agentLinkSecret());
+        const linkPath = buildAgentRoomPath(room.id, token);
+        return sendJson(res, 201, {
+          ok: true,
+          url: requestOrigin(req) + linkPath,
+          path: linkPath,
+          expiresAt,
+          agentName,
+          roomId: room.id,
+        });
+      }
 
       if (rest === '' && req.method === 'GET') {
         return sendJson(res, 200, {

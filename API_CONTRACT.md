@@ -132,6 +132,13 @@ itu -> **400**; rebutan -> **409** atomik.
 
 - `GET /api/prompt-template` (publik, tanpa auth) -> `{ok, template, source}`. Template HANYA mengatur cara pesan room digabungkan menjadi transkrip: `lineFormat` (`{sender}: {text}`), `separator`, `contextMessages` (1..20), `attachmentFormat` (`[Lampiran: {name} — {url}]`), `attachmentPendingFormat`. Dibaca dari `prompt-template.json` di repo (validasi di `lib/prompt-template.js`); bila file hilang/rusak/tidak lolos validasi, template bawaan yang aman dikembalikan (`source: "builtin"`). Validasi menolak template yang literalnya mengandung huruf/kata instruksi — template TIDAK BOLEH menambah pesan sistem ke prompt relay (relay harus DIAM, hanya mengantarkan transkrip pesan room). Aplikasi mengambil ini saat start + berkala, cache lokal; bila server tidak terjangkau, aplikasi memakai template bawaan.
 
+## Tautan agent per-room / halaman ruang (server 2.3.0)
+
+- `POST /api/rooms/:id/agent-link` (Bearer holder) `{agentName}` -> 201 `{ok, url, path, expiresAt, agentName, roomId}`. Hanya owner/member room (403 selain itu); `agentName` harus nama persis salah satu `room.agents` (400 selain itu). `url` absolut dari Host/proto request (`x-forwarded-proto/host` dihormati sesudah validasi bentuk), `path` relatif `/room/:roomId?token=...`.
+- Token tautan: HMAC-SHA256 secret server (`JWT_SECRET`, fallback bridge token; domain separation di `lib/agent-room.js`), terikat `roomId+agentName+userId` holder + `exp` + nonce, TTL 60 menit. Kredensial holder tidak pernah masuk token/respons/halaman. Verifikasi timing-safe + cek ulang: room cocok, agent masih anggota room, holder masih owner/member — selain itu 401 tanpa data room.
+- `GET /room/:roomId?token=...` -> halaman HTML server-rendered: judul room, aturan singkat, pesan sebagai balon DOM terpisah (sender/isi/waktu, HTML di-escape, lampiran jadi tautan/gambar), form kirim. `POST /room/:roomId/messages?token=...` (form `text`) -> 303 kembali ke halaman.
+- `GET /api/agent-room?token=...` -> `{ok, room:{id,name}, agentName, messages}`; `POST /api/agent-room/messages?token=... {text}` -> 201 `{ok, message}`. Token juga boleh header `X-Agent-Room-Token`. Pengirim selalu `agentName` dari token (`sender` body diabaikan), pesan `kind:"chat"` + broadcast. Teks kosong / `DIAM` / `SILENCE` persis (case-insensitive, trim) -> 400; maks 20000 karakter.
+
 ## Bridge Muse (inti produk)
 
 - Token bridge: env `HOLDER_BRIDGE_TOKEN`, bila kosong dibuat random & disimpan di `data/.bridge-token` (0600). JANGAN tampilkan token di UI.
@@ -153,6 +160,7 @@ itu -> **400**; rebutan -> **409** atomik.
 - `server.js` — backend API (Tim Server Muse Holder Railway)
 - `lib/auth.js` — JWT server + verifikasi Google ID token
 - `lib/sync.js` — logika murni sync (sanitize + dedupe + merge)
+- `lib/agent-room.js` — token tautan agent per-room + render halaman ruang + validasi teks (logika murni)
 - `store/` — store interface + `supabase-store.js` (REST PostgREST, UTAMA)
   + `json-store.js` (fallback/dev) + `schema.sql` + `seed.js`
 - `bridge/muse-holder-coordinator.js` + `bridge/muse-bridge.js` (Tim Bridge)
