@@ -9,6 +9,7 @@ WORKDIR /app
 COPY package.json ./
 # Tanpa dependensi npm — tidak ada npm install yang dibutuhkan.
 COPY server.js ./
+COPY prompt-template.json ./
 COPY lib ./lib
 COPY store ./store
 COPY bridge ./bridge
