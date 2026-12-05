@@ -44,8 +44,12 @@ const HOST = process.env.HOST || '0.0.0.0';
 const DIR = __dirname;
 const DATA_DIR = path.join(DIR, 'data');
 const KB_DIR = path.join(DATA_DIR, 'kb');
+// v2.6 — lampiran room (gambar + file): disimpan di disk server
+// (pola yang sama seperti KB docs di atas), disajikan lewat URL
+// /api/rooms/:id/attachments/<file> yang berisi uid acak.
+const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -53,6 +57,9 @@ const JWT_EXPIRES_SEC = parseInt(process.env.JWT_EXPIRES_SEC || String(30 * 24 *
 
 const STATUSES = ['TODO', 'IN_PROGRESS', 'DONE', 'BLOCKED', 'WAITING_FOR_OTHER'];
 const MAX_KB_BYTES = 200 * 1024;
+// v2.6 — batas ukuran lampiran room: 10 MB (aplikasi + server
+// menolak yang lebih besar dengan pesan yang jelas).
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 // ---- agents per ruangan (keputusan user: maks 10 agent per room) ----
 const MAX_AGENTS_PER_ROOM = (() => {
@@ -204,6 +211,26 @@ function readBody(req, maxBytes) {
     req.on('error', reject);
   });
 }
+// v2.6 — baca bodi MENTAH (byte file lampiran, bukan JSON). Batas
+// keras MAX_ATTACHMENT_BYTES; lebih dari itu -> 413 di pemanggil.
+function readRawBody(req, maxBytes) {
+  const limit = maxBytes || MAX_ATTACHMENT_BYTES;
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooBig = false;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { tooBig = true; return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (tooBig) return reject(Object.assign(new Error('file terlalu besar'), { code: 'TOO_BIG' }));
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
 function bearerToken(req) {
   const h = req.headers['authorization'] || '';
   const m = h.match(/^Bearer\s+(.+)$/i);
@@ -245,6 +272,38 @@ async function roomOr404(res, id) {
 function safeFilename(name) {
   const base = path.basename(String(name || 'dokumen.txt')).replace(/[^\w.\-]+/g, '_').replace(/^\.+/, '');
   return base.slice(0, 100) || 'dokumen.txt';
+}
+// v2.6 — bersihkan objek lampiran dari klien (pesan / set-attachment):
+// hanya field yang dikenal, ukuran dibatasi, url harus menunjuk ke
+// lampiran server ini — path relatif (/api/rooms/...) atau URL absolut
+// yang path-nya sama; URL luar tidak diterima. Kembalikan SELALU
+// path relatif (kanonis) supaya penyimpanan konsisten.
+function sanitizeAttachment(a) {
+  if (!a || typeof a !== 'object') return null;
+  let url = String(a.url || '').trim().slice(0, 2048);
+  if (/^https?:\/\//i.test(url)) {
+    try { url = new URL(url).pathname; } catch (_) { return null; }
+  }
+  if (!url.startsWith('/api/rooms/')) return null;
+  const size = Number(a.size);
+  if (!Number.isFinite(size) || size < 0 || size > MAX_ATTACHMENT_BYTES) return null;
+  const kind = a.kind === 'image' ? 'image' : 'file';
+  return {
+    kind,
+    name: safeFilename(a.name || 'dokumen'),
+    size: Math.floor(size),
+    mime: String(a.mime || 'application/octet-stream').slice(0, 200),
+    url,
+  };
+}
+// v2.6 — tebak MIME dari ekstensi (untuk unduhan lampiran publik).
+function mimeForAttachmentFile(file) {
+  const ext = path.extname(String(file || '')).toLowerCase();
+  return {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf',
+    '.txt': 'text/plain', '.md': 'text/plain', '.json': 'application/json',
+  }[ext] || 'application/octet-stream';
 }
 
 // ---- slash commands: /task /claim /done /status /block ----
@@ -545,6 +604,33 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
 
+    // ---- unduh lampiran room (PUBLIK lewat URL yang tidak bisa ditebak) ----
+    // GET /api/rooms/:id/attachments/:file — TANPA Bearer: agent Muse
+    // hanya menerima URL teks di prompt relay dan harus bisa membuka
+    // gambar/file ini dari WebView-nya. Keamanannya dari nama file
+    // yang berisi uid acak (att_...) — URL hanya dibagikan di dalam
+    // room + prompt relay agent room itu, seperti tautan berbagi biasa.
+    // Upload tetap butuh login (di bagian room di bawah).
+    const dl = p.match(/^\/api\/rooms\/([^/]+)\/attachments\/([^/]+)$/);
+    if (dl && req.method === 'GET') {
+      const roomId = decodeURIComponent(dl[1]);
+      const file = decodeURIComponent(dl[2]);
+      if (!/^att_[A-Za-z0-9]+\-[\w.\-]{1,100}$/.test(file) || file.includes('..')) {
+        return sendJson(res, 404, { ok: false, error: 'not found' });
+      }
+      const fp = path.join(ATTACH_DIR, roomId, file);
+      let buf;
+      try { buf = fs.readFileSync(fp); } catch (_) {
+        return sendJson(res, 404, { ok: false, error: 'lampiran tidak ditemukan' });
+      }
+      res.writeHead(200, {
+        'Content-Type': mimeForAttachmentFile(file),
+        'Content-Length': buf.length,
+        'Cache-Control': 'public, max-age=86400',
+      });
+      return res.end(buf);
+    }
+
     // ---- semua /api/* lain butuh Bearer (JWT atau sesi lokal) ----
     if (p.startsWith('/api/')) {
       let user = await authUser(req);
@@ -612,6 +698,8 @@ const server = http.createServer(async (req, res) => {
             await store.createMessage({
               id: m.id, roomId: m.roomId, sender: String(m.sender || user.name),
               text: String(m.text || ''), ts: m.ts || nowIso(), kind: m.kind === 'system' ? 'system' : 'chat',
+              // v2.6 — lampiran ikut termigrasi (sudah dibersihkan).
+              attachment: sanitizeAttachment(m.attachment),
             });
           } catch (_) { /* duplikat (PK) di Supabase — abaikan, sudah ada */ }
         }
@@ -704,6 +792,21 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      // DELETE /api/rooms/:id — hapus room + pesan + tugasnya (v2.6).
+      // Hanya pemilik room (ownerId) yang boleh. Klien yang
+      // menghapus lokal dulu lalu memanggil ini saat online; kalau
+      // room sudah tidak ada, roomOr404 di atas menjawab 404.
+      if (rest === '' && req.method === 'DELETE') {
+        if (room.ownerId !== user.id) {
+          return sendJson(res, 403, { ok: false, error: 'hanya pemilik room yang boleh menghapus room' });
+        }
+        await store.deleteRoom(roomId);
+        // v2.6 — hapus file lampiran room ini dari disk (best-effort).
+        try { fs.rmSync(path.join(ATTACH_DIR, roomId), { recursive: true, force: true }); } catch (_) { /* abaikan */ }
+        broadcast(roomId, { type: 'room_deleted', roomId });
+        return sendJson(res, 200, { ok: true, deleted: roomId });
+      }
+
       // POST /api/rooms/:id/moderator {name: string|null} — set/ganti/hapus
       // moderator utama room. Hanya pemilik room (ownerId) yang boleh.
       // Validasi: name harus salah satu agent di room, atau null/kosong
@@ -750,25 +853,87 @@ const server = http.createServer(async (req, res) => {
         const list = await store.listMessages(roomId, limit);
         return sendJson(res, 200, { ok: true, messages: list });
       }
-      // POST /api/rooms/:id/messages {sender?, text}
+      // POST /api/rooms/:id/messages {sender?, text, attachment?}
       if (rest === '/messages' && req.method === 'POST') {
         const b = await readBody(req);
         const sender = String(b.sender || user.name || '').trim();
         const text = String(b.text || '').trim();
         if (!sender) return sendJson(res, 400, { ok: false, error: 'sender wajib diisi' });
         if (!text) return sendJson(res, 400, { ok: false, error: 'text wajib diisi' });
-        const msg = { id: uid('msg'), roomId, sender, text, ts: nowIso(), kind: 'chat' };
-        await store.createMessage(msg);
+        // v2.6 — lampiran (sudah diunggah dulu lewat endpoint di
+        // bawah; di sini hanya ditempelkan ke pesan).
+        const attachment = sanitizeAttachment(b.attachment);
+        const msg = { id: uid('msg'), roomId, sender, text, ts: nowIso(), kind: 'chat', attachment };
+        const stored = await store.createMessage(msg);
         let reply = null;
         if (text.startsWith('/')) reply = await handleCommand(roomId, sender, text, user.name);
         if (reply) {
           const s = await sysMsg(roomId, reply);
-          broadcast(roomId, { type: 'message', message: msg });
+          broadcast(roomId, { type: 'message', message: stored });
           broadcast(roomId, { type: 'message', message: s });
-          return sendJson(res, 201, { ok: true, message: msg, command_reply: s });
+          return sendJson(res, 201, { ok: true, message: stored, command_reply: s });
         }
-        broadcast(roomId, { type: 'message', message: msg });
-        return sendJson(res, 201, { ok: true, message: msg });
+        broadcast(roomId, { type: 'message', message: stored });
+        return sendJson(res, 201, { ok: true, message: stored });
+      }
+
+      // POST /api/rooms/:id/attachments — unggah file lampiran room
+      // (v2.6). Bodi MENTAH (bukan JSON/multipart): header
+      // X-Filename + X-Mime-Type. Batas 10 MB (413 bila lebih).
+      // Disimpan di disk server (data/attachments/<roomId>/), pola
+      // yang sama seperti KB docs. Kembalikan path relatif — aplikasi
+      // membangun URL absolut dari alamat servernya sendiri.
+      if (rest === '/attachments' && req.method === 'POST') {
+        const filename = safeFilename(req.headers['x-filename'] || 'dokumen');
+        const mime = String(req.headers['x-mime-type'] || 'application/octet-stream').slice(0, 200);
+        let buf;
+        try {
+          buf = await readRawBody(req, MAX_ATTACHMENT_BYTES + 1);
+        } catch (e) {
+          if (e.code === 'TOO_BIG') {
+            return sendJson(res, 413, { ok: false, error: 'file terlalu besar — maks 10 MB' });
+          }
+          throw e;
+        }
+        if (!buf || buf.length === 0) {
+          return sendJson(res, 400, { ok: false, error: 'file kosong' });
+        }
+        if (buf.length > MAX_ATTACHMENT_BYTES) {
+          return sendJson(res, 413, { ok: false, error: 'file terlalu besar — maks 10 MB' });
+        }
+        const diskName = uid('att') + '-' + filename;
+        const roomAttachDir = path.join(ATTACH_DIR, roomId);
+        fs.mkdirSync(roomAttachDir, { recursive: true });
+        fs.writeFileSync(path.join(roomAttachDir, diskName), buf);
+        const relPath = '/api/rooms/' + roomId + '/attachments/' + diskName;
+        const kind = mime.toLowerCase().startsWith('image/') ? 'image' : 'file';
+        return sendJson(res, 201, {
+          ok: true, path: relPath, name: filename, size: buf.length, mime, kind,
+        });
+      }
+
+      // POST /api/rooms/:id/messages/:messageId/attachment — tempelkan
+      // lampiran ke pesan yang sudah ada (v2.6, retry lampiran
+      // tertunda: pesan sudah terkirim, lampiran baru terunggah).
+      const attM = rest.match(/^\/messages\/([^/]+)\/attachment$/);
+      if (attM && req.method === 'POST') {
+        const messageId = decodeURIComponent(attM[1]);
+        const b = await readBody(req);
+        const attachment = sanitizeAttachment(b.url ? b : (b.attachment || null));
+        if (!attachment) {
+          return sendJson(res, 400, { ok: false, error: 'lampiran tidak valid (butuh url /api/rooms/...)' });
+        }
+        try {
+          const updated = await store.updateMessageAttachment(roomId, messageId, attachment);
+          if (!updated) return sendJson(res, 404, { ok: false, error: 'pesan tidak ditemukan: ' + messageId });
+        } catch (e) {
+          if (e.code === 'NO_ATTACHMENT_COLUMN') {
+            return sendJson(res, 400, { ok: false, error: 'kolom attachment belum ada di Supabase — jalankan migrations/002-attachments.sql di SQL Editor' });
+          }
+          throw e;
+        }
+        broadcast(roomId, { type: 'message_attachment', roomId, messageId, attachment });
+        return sendJson(res, 200, { ok: true, messageId, attachment });
       }
 
       // GET /api/rooms/:id/tasks | POST /api/rooms/:id/tasks
