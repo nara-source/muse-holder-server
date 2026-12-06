@@ -79,7 +79,7 @@ const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
 // terkonfigurasi dan upload jatuh ke disk lama (fallback v2.6).
 const attachmentStorage = createAttachmentStorage();
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.4.3';
+const VERSION = '2.4.5';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -455,22 +455,79 @@ async function createAgentRoomMessage(payload, rawText, attachment) {
   broadcast(payload.roomId, { type: 'message', message });
   return { message };
 }
-// v2.4.3 — simpan SATU file lampiran room (dipakai endpoint holder
+// v2.4.5 — tebak MIME gambar/video dari magic bytes isi file
+// (bukan dari header X-Mime-Type yang dikirim app — header bisa
+// salah). AKAR "gambar dilabeli video" 2026-12-07 06:03 WIB: app
+// lama menebak semua file ftyp jadi video/mp4 (tanpa cek brand) dan
+// header yang salah menang atas isi file. Server di sini adalah
+// pemeriksa terakhir: bila isi terbukti gambar/video, MIME + kind
+// yang disimpan mengikuti ISI, bukan klaim pengirim. AVIF/HEIC
+// (ftyp) adalah gambar, bukan video. Brand tak dikenal -> null.
+function sniffMediaMime(buf) {
+  if (!Buffer.isBuffer(buf)) return null;
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 &&
+      buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 &&
+      buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 &&
+      buf[2] === 0x46) return 'image/gif';
+  if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 &&
+      buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 &&
+      buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+    return 'image/webp';
+  }
+  if (buf.length >= 12 && buf[4] === 0x66 && buf[5] === 0x74 &&
+      buf[6] === 0x79 && buf[7] === 0x70) {
+    const brand = buf.toString('ascii', 8, 12);
+    if (['isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6',
+         'mp41', 'mp42', 'avc1', 'dash', 'M4V ', 'M4P ', 'mmp4'].includes(brand)) {
+      return 'video/mp4';
+    }
+    if (['avif', 'avis', 'av01'].includes(brand)) return 'image/avif';
+    if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
+      return 'image/heic';
+    }
+    return null;
+  }
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 &&
+      buf[2] === 0xdf && buf[3] === 0xa3) return 'video/webm';
+  return null;
+}
+
+// v2.4.4 — simpan SATU file lampiran room (dipakai endpoint holder
 // /api/rooms/:id/attachments DAN upload agent /room/:id/messages):
 // tujuan UTAMA Supabase Storage (URL publik permanen), gagal Storage
 // -> fallback disk lama (v2.6). Mengembalikan objek lampiran siap
 // simpan ke pesan {kind, name, size, mime, url} + info storage.
+// v2.4.4 — JAMINAN, BUKAN SUKSES PALSU: buf kosong DITOLAK (throw —
+// pemanggil mengembalikan 500/502 yang jelas, bukan 201 dengan
+// lampiran 0 byte); tulis disk DIVERIFIKASI (ukuran file di disk
+// harus sama dengan buf, kalau tidak throw); bila Storage DAN disk
+// sama-sama gagal, throw — app relay lalu retry sebagai
+// MEDIA_PENDING, bukan mengira lampiran sudah permanen.
 async function storeRoomAttachment(roomId, filename, buf, mime) {
+  if (!buf || buf.length === 0) {
+    throw new Error('file kosong — lampiran 0 byte ditolak');
+  }
   const safeName = safeFilename(filename);
   const diskName = uid('att') + '-' + safeName;
-  const lowerMime = String(mime || 'application/octet-stream').toLowerCase();
+  // v2.4.5 — MIME + kind dari ISI (magic bytes), bukan klaim header:
+  // isi yang terbukti gambar/video mengalahkan X-Mime-Type. Tanpa
+  // bukti isi, pakai mime yang diklaim (sudah divalidasi image/* /
+  // video/* oleh pemanggil).
+  const sniffed = sniffMediaMime(buf);
+  const effectiveMime = sniffed || mime;
+  const lowerMime = String(effectiveMime || 'application/octet-stream').toLowerCase();
   const kind = lowerMime.startsWith('image/') ? 'image'
     : lowerMime.startsWith('video/') ? 'video' : 'file';
   if (attachmentStorage.configured) {
     try {
-      const stored = await attachmentStorage.upload(roomId, diskName, buf, mime);
+      const stored = await attachmentStorage.upload(roomId, diskName, buf, effectiveMime);
+      if (!stored || !stored.url) {
+        throw new Error('upload Storage tidak mengembalikan URL');
+      }
       return {
-        attachment: { kind, name: safeName, size: buf.length, mime, url: stored.url },
+        attachment: { kind, name: safeName, size: buf.length, mime: effectiveMime, url: stored.url },
         storage: 'supabase',
       };
     } catch (e) {
@@ -479,10 +536,19 @@ async function storeRoomAttachment(roomId, filename, buf, mime) {
   }
   const roomAttachDir = path.join(ATTACH_DIR, roomId);
   fs.mkdirSync(roomAttachDir, { recursive: true });
-  fs.writeFileSync(path.join(roomAttachDir, diskName), buf);
+  const diskPath = path.join(roomAttachDir, diskName);
+  fs.writeFileSync(diskPath, buf);
+  // Verifikasi tulis disk: ukuran harus sama persis, kalau tidak
+  // file corrupt / disk penuh — jangan klaim sukses.
+  let written = -1;
+  try { written = fs.statSync(diskPath).size; } catch (_) { written = -1; }
+  if (written !== buf.length) {
+    try { fs.unlinkSync(diskPath); } catch (_) {}
+    throw new Error('gagal menyimpan lampiran ke disk (ukuran tidak cocok)');
+  }
   const relPath = '/api/rooms/' + roomId + '/attachments/' + diskName;
   return {
-    attachment: { kind, name: safeName, size: buf.length, mime, url: relPath },
+    attachment: { kind, name: safeName, size: buf.length, mime: effectiveMime, url: relPath },
     storage: 'disk',
   };
 }
@@ -517,13 +583,22 @@ function sanitizeAttachment(a) {
     return null;
   }
   const size = Number(a.size);
-  if (!Number.isFinite(size) || size < 0 || size > MAX_ATTACHMENT_BYTES) return null;
-  const attKind = a.kind === 'image' ? 'image' : a.kind === 'video' ? 'video' : 'file';
+  // v2.4.4 — lampiran 0 byte DITOLAK: lampiran tanpa isi bukan
+  // lampiran — sebelumnya size 0 lolos dan bisa jadi balon "gambar"
+  // tanpa gambar. App relay lalu retry (MEDIA_PENDING), bukan
+  // mengira lampiran sudah permanen.
+  if (!Number.isFinite(size) || size <= 0 || size > MAX_ATTACHMENT_BYTES) return null;
+  // v2.4.5 — kind dari MIME, BUKAN dari field kind klien: klien yang
+  // mengirim kind "video" + mime image/png (atau sebaliknya) tidak
+  // boleh membuat balon salah jenis. MIME adalah kebenaran.
+  const cleanMime = String(a.mime || 'application/octet-stream').slice(0, 200);
+  const attKind = cleanMime.toLowerCase().startsWith('image/') ? 'image'
+    : cleanMime.toLowerCase().startsWith('video/') ? 'video' : 'file';
   return {
     kind: attKind,
     name: safeFilename(a.name || 'dokumen'),
     size: Math.floor(size),
-    mime: String(a.mime || 'application/octet-stream').slice(0, 200),
+    mime: cleanMime,
     url,
   };
 }
@@ -1227,7 +1302,11 @@ const server = http.createServer(async (req, res) => {
       if (rest === '/messages' && req.method === 'POST') {
         const b = await readBody(req);
         const sender = String(b.sender || user.name || '').trim();
-        const text = String(b.text || '').trim();
+        // v2.4.5 — buang baris teknis bocor (termasuk label lampiran
+        // "[Gambar: <uuid>]") SEBELUM disimpan — relay/app adalah
+        // penyaring utama, server jaring pengaman terakhir supaya
+        // label internal tidak pernah tersimpan di pesan room.
+        const text = stripTechnicalMessageLines(String(b.text || '').trim());
         if (!sender) return sendJson(res, 400, { ok: false, error: 'sender wajib diisi' });
         // v2.6 — lampiran (sudah diunggah dulu lewat endpoint di
         // bawah; di sini hanya ditempelkan ke pesan).
@@ -1262,6 +1341,12 @@ const server = http.createServer(async (req, res) => {
       if (rest === '/attachments' && req.method === 'POST') {
         const filename = safeFilename(req.headers['x-filename'] || 'dokumen');
         const mime = String(req.headers['x-mime-type'] || 'application/octet-stream').slice(0, 200);
+        // v2.4.4 — mime wajib gambar/video: executable / mime aneh
+        // ditolak 415 yang jelas, bukan disimpan lalu gagal dibuka.
+        const lowerMime = mime.toLowerCase();
+        if (!lowerMime.startsWith('image/') && !lowerMime.startsWith('video/')) {
+          return sendJson(res, 415, { ok: false, error: 'mime lampiran harus image/* atau video/*: ' + mime });
+        }
         let buf;
         try {
           buf = await readRawBody(req, MAX_ATTACHMENT_BYTES + 1);
@@ -1277,8 +1362,20 @@ const server = http.createServer(async (req, res) => {
         if (buf.length > MAX_ATTACHMENT_BYTES) {
           return sendJson(res, 413, { ok: false, error: 'file terlalu besar — maks 10 MB' });
         }
-        const stored = await storeRoomAttachment(roomId, filename, buf, mime);
+        // v2.4.4 — gagal simpan (Storage + disk) = 502 yang jelas
+        // supaya app retry (MEDIA_PENDING), BUKAN 201 palsu; ukuran
+        // hasil simpan harus sama dengan yang dikirim.
+        let stored;
+        try {
+          stored = await storeRoomAttachment(roomId, filename, buf, mime);
+        } catch (e) {
+          console.error('[attachments] simpan lampiran gagal:', e.message);
+          return sendJson(res, 502, { ok: false, error: 'gagal menyimpan lampiran: ' + e.message });
+        }
         const a = stored.attachment;
+        if (!a || !a.url || a.size !== buf.length) {
+          return sendJson(res, 502, { ok: false, error: 'lampiran tersimpan tidak valid (ukuran/URL tidak cocok)' });
+        }
         return sendJson(res, 201, {
           ok: true, path: a.url, url: a.url,
           name: a.name, size: a.size, mime: a.mime, kind: a.kind,
