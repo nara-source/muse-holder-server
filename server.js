@@ -50,6 +50,9 @@ const {
   validateAgentMessageText, renderAgentRoomPage, renderAgentRoomErrorPage,
   buildAgentRoomPath,
 } = require('./lib/agent-room');
+// Proxy otomatis Holder: tunnel WebSocket terautentikasi ke muse.ai:443
+// supaya WebView Muse keluar lewat IP server ini, bukan IP HP.
+const { handleProxyTunnelUpgrade } = require('./lib/proxy-tunnel');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -61,7 +64,7 @@ const KB_DIR = path.join(DATA_DIR, 'kb');
 // /api/rooms/:id/attachments/<file> yang berisi uid acak.
 const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.3.0';
+const VERSION = '2.4.0';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -482,6 +485,7 @@ const server = http.createServer(async (req, res) => {
       const c = await store.counts();
       return sendJson(res, 200, {
         ok: true, service: 'muse-holder-server', version: VERSION, store: store.kind,
+        proxyTunnel: true,
         maxAgentsPerRoom: MAX_AGENTS_PER_ROOM,
         rooms: c.rooms, messages: c.messages,
         tasks: c.tasks, users: c.users,
@@ -1316,6 +1320,16 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) return sendJson(res, 500, { ok: false, error: 'server error: ' + e.message });
     try { res.end(); } catch (_) { /* abaikan */ }
   }
+});
+
+// Proxy tunnel WebSocket. Auth dan allowlist tujuan diperiksa di
+// lib/proxy-tunnel.js sebelum byte apa pun diteruskan.
+server.on('upgrade', (req, socket, head) => {
+  handleProxyTunnelUpgrade(req, socket, head, { authUser })
+    .then((handled) => {
+      if (!handled) socket.destroy();
+    })
+    .catch(() => socket.destroy());
 });
 
 (async () => {
