@@ -41,6 +41,11 @@ const { sanitizeSyncPayload, mergeSync } = require('./lib/sync');
 // v2.8 — template prompt relay sebagai DATA (bukan string di APK):
 // dibaca dari prompt-template.json, disajikan publik.
 const { loadPromptTemplate } = require('./lib/prompt-template');
+// v2.4.2 — lampiran permanen di Supabase Storage (bukan disk Railway):
+// lib/storage.js (upload / hapus-per-room / klasifikasi URL).
+const {
+  createAttachmentStorage, classifyAttachmentUrl,
+} = require('./lib/storage');
 // halaman ruang app 3.2.1 / server 2.3.0 — tautan agent per-room (60 menit): holder
 // membuat tautan untuk satu agent; agent membaca/mengirim pesan lewat
 // halaman HTML /room/:id atau JSON /api/agent-room, tanpa kredensial
@@ -60,8 +65,13 @@ const KB_DIR = path.join(DATA_DIR, 'kb');
 // (pola yang sama seperti KB docs di atas), disajikan lewat URL
 // /api/rooms/:id/attachments/<file> yang berisi uid acak.
 const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
+// v2.4.2 — storage lampiran permanen (Supabase Storage, bucket
+// publik `room-attachments` / env HOLDER_ATTACHMENT_BUCKET). Bila
+// SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY kosong, storage tidak
+// terkonfigurasi dan upload jatuh ke disk lama (fallback v2.6).
+const attachmentStorage = createAttachmentStorage();
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.4.1';
+const VERSION = '2.4.2';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -354,21 +364,30 @@ function safeFilename(name) {
 }
 // v2.6 — bersihkan objek lampiran dari klien (pesan / set-attachment):
 // hanya field yang dikenal, ukuran dibatasi, url harus menunjuk ke
-// lampiran server ini — path relatif (/api/rooms/...) atau URL absolut
-// yang path-nya sama; URL luar tidak diterima. Kembalikan SELALU
-// path relatif (kanonis) supaya penyimpanan konsisten.
+// lampiran server ini — path relatif disk (/api/rooms/...) ATAU URL
+// publik Supabase Storage bucket lampiran (v2.4.2). URL luar lain
+// (termasuk URL Muse mentah yang kadaluarsa) TIDAK diterima sebagai
+// lampiran tersimpan. Kembalikan URL kanonis: path relatif untuk disk,
+// URL absolut untuk Storage.
 function sanitizeAttachment(a) {
   if (!a || typeof a !== 'object') return null;
   let url = String(a.url || '').trim().slice(0, 2048);
-  if (/^https?:\/\//i.test(url)) {
-    try { url = new URL(url).pathname; } catch (_) { return null; }
+  const kind = classifyAttachmentUrl(url);
+  if (kind === 'disk') {
+    if (/^https?:\/\//i.test(url)) {
+      try { url = new URL(url).pathname; } catch (_) { return null; }
+      if (!url.startsWith('/api/rooms/')) return null;
+    }
+  } else if (kind === 'storage') {
+    // URL absolut Supabase Storage — simpan apa adanya.
+  } else {
+    return null;
   }
-  if (!url.startsWith('/api/rooms/')) return null;
   const size = Number(a.size);
   if (!Number.isFinite(size) || size < 0 || size > MAX_ATTACHMENT_BYTES) return null;
-  const kind = a.kind === 'image' ? 'image' : 'file';
+  const attKind = a.kind === 'image' ? 'image' : 'file';
   return {
-    kind,
+    kind: attKind,
     name: safeFilename(a.name || 'dokumen'),
     size: Math.floor(size),
     mime: String(a.mime || 'application/octet-stream').slice(0, 200),
@@ -483,6 +502,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true, service: 'muse-holder-server', version: VERSION, store: store.kind,
         maxAgentsPerRoom: MAX_AGENTS_PER_ROOM,
+        // v2.4.2 — 'supabase' = lampiran baru permanen di Storage;
+        // 'disk' = fallback v2.6 (env Supabase belum di-set).
+        attachmentStorage: attachmentStorage.configured ? 'supabase' : 'disk',
+        attachmentBucket: attachmentStorage.configured ? attachmentStorage.bucket : null,
         rooms: c.rooms, messages: c.messages,
         tasks: c.tasks, users: c.users,
       });
@@ -950,9 +973,13 @@ const server = http.createServer(async (req, res) => {
       if (!room) return;
 
       // POST /api/rooms/:id/agent-link {agentName} — buat tautan agent
-      // 60 menit (halaman ruang). Hanya owner/member room; agentName harus nama
+      // TANPA kedaluwarsa waktu (v2.4.2 — berlaku selama room ada;
+      // dicabut otomatis bila room dihapus / agent dikeluarkan /
+      // holder bukan lagi owner-member, dicek per-akses di
+      // resolveAgentRoom). Hanya owner/member room; agentName harus nama
       // persis salah satu room.agents. Respons tidak membawa kredensial
       // holder — hanya token tautan terikat room+agent+holder.
+      // expiresAt = null (tidak ada kedaluwarsa waktu).
       if (rest === '/agent-link' && req.method === 'POST') {
         if (room.ownerId !== user.id && !(room.members || []).includes(user.id)) {
           return sendJson(res, 403, { ok: false, error: 'hanya owner/member room yang boleh membuat tautan agent' });
@@ -997,6 +1024,11 @@ const server = http.createServer(async (req, res) => {
         await store.deleteRoom(roomId);
         // v2.6 — hapus file lampiran room ini dari disk (best-effort).
         try { fs.rmSync(path.join(ATTACH_DIR, roomId), { recursive: true, force: true }); } catch (_) { /* abaikan */ }
+        // v2.4.2 — hapus juga objek Storage room ini: tautan permanen
+        // mati BERSAMA room-nya (itulah batas berlakunya). Best-effort.
+        if (attachmentStorage.configured) {
+          try { await attachmentStorage.deleteRoom(roomId); } catch (_) { /* abaikan */ }
+        }
         broadcast(roomId, { type: 'room_deleted', roomId });
         return sendJson(res, 200, { ok: true, deleted: roomId });
       }
@@ -1096,13 +1128,29 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 413, { ok: false, error: 'file terlalu besar — maks 10 MB' });
         }
         const diskName = uid('att') + '-' + filename;
+        const kind = mime.toLowerCase().startsWith('image/') ? 'image' : 'file';
+        // v2.4.2 — tujuan UTAMA: Supabase Storage (URL publik permanen,
+        // tanpa expiry, hidup selama room ada). Gagal Storage -> jatuh
+        // ke disk lama (v2.6) supaya upload tetap berhasil; kegagalan
+        // Storage dicatat di log server (tanpa isi file / kredensial).
+        if (attachmentStorage.configured) {
+          try {
+            const stored = await attachmentStorage.upload(roomId, diskName, buf, mime);
+            return sendJson(res, 201, {
+              ok: true, path: stored.url, url: stored.url,
+              name: filename, size: buf.length, mime, kind, storage: 'supabase',
+            });
+          } catch (e) {
+            console.error('[attachments] upload Storage gagal, fallback disk:', e.message);
+          }
+        }
         const roomAttachDir = path.join(ATTACH_DIR, roomId);
         fs.mkdirSync(roomAttachDir, { recursive: true });
         fs.writeFileSync(path.join(roomAttachDir, diskName), buf);
         const relPath = '/api/rooms/' + roomId + '/attachments/' + diskName;
-        const kind = mime.toLowerCase().startsWith('image/') ? 'image' : 'file';
         return sendJson(res, 201, {
           ok: true, path: relPath, name: filename, size: buf.length, mime, kind,
+          storage: 'disk',
         });
       }
 
