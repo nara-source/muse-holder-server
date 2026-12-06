@@ -394,7 +394,7 @@ test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async ()
       if (!health) await new Promise((r) => setTimeout(r, 100));
     }
     assert.ok(health, 'server test tidak naik: ' + childLog);
-    assert.equal(health.version, '2.4.3');
+    assert.equal(health.version, '2.4.5');
     // Tanpa env Supabase di test ini: storage lampiran = disk (fallback).
     assert.equal(health.attachmentStorage, 'disk');
     assert.equal(health.attachmentBucket, null);
@@ -788,16 +788,11 @@ async function startHolderTestServer() {
     try { data = JSON.parse(text); } catch (_) { /* HTML */ }
     return { status: res.status, headers: res.headers, text, data };
   };
-  let health = null;
-  for (let i = 0; i < 50 && !health; i++) {
-    try {
-      const r = await json('GET', '/health');
-      if (r.status === 200) health = r.data;
-    } catch (_) { /* belum naik */ }
-    if (!health) await new Promise((r) => setTimeout(r, 100));
-  }
-  assert.ok(health, 'server test 2.4.3 tidak naik: ' + childLog);
-  assert.equal(health.version, '2.4.3');
+  // v2.4.5 — AKAR hang suite (>120 dtk, 2026-12-07): assert versi di
+  // bawah dulu melempar SEBELUM stop() dikembalikan — child server
+  // yatim menahan event loop selamanya dan `node --test` tidak
+  // pernah selesai. Sekarang kegagalan health-check membunuh child
+  // + membersihkan tmp dulu, baru melempar — suite selalu selesai.
   const stop = async () => {
     child.kill('SIGTERM');
     await Promise.race([
@@ -807,6 +802,21 @@ async function startHolderTestServer() {
     if (child.exitCode === null) child.kill('SIGKILL');
     fs.rmSync(tmp, { recursive: true, force: true });
   };
+  try {
+    let health = null;
+    for (let i = 0; i < 50 && !health; i++) {
+      try {
+        const r = await json('GET', '/health');
+        if (r.status === 200) health = r.data;
+      } catch (_) { /* belum naik */ }
+      if (!health) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(health, 'server test 2.4.5 tidak naik: ' + childLog);
+    assert.equal(health.version, '2.4.5');
+  } catch (e) {
+    await stop();
+    throw e;
+  }
   return { base, json, stop };
 }
 
@@ -1040,6 +1050,91 @@ test('relay media dua arah HTTP 2.4.3: bridge + holder + agent-room multipart', 
       redirect: 'manual',
     });
     assert.equal(viaHeader.status, 303);
+  } finally {
+    await stop();
+  }
+});
+
+// ---- v2.4.5: lampiran diklasifikasi dari isi (magic bytes), label bocor dibuang ----
+// AKAR 2026-12-07 06:03 WIB: gambar dilabeli video + "[Gambar: <uuid>]"
+// tampil di balon. Server adalah pemeriksa terakhir: storeRoomAttachment
+// mengalahkan X-Mime-Type yang salah dengan magic bytes isi file
+// (AVIF/HEIC = gambar, bukan video/mp4), sanitizeAttachment menurunkan
+// kind dari MIME (bukan field kind klien), dan stripTechnicalMessageLines
+// membuang baris label "[Gambar: ...]" dari teks pesan.
+test('v2.4.5: upload lampiran gagal = error jelas, bukan sukses palsu', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.ok(src.includes("const VERSION = '2.4.5'"));
+  assert.ok(src.includes('file kosong — lampiran 0 byte ditolak'));
+  assert.ok(src.includes('gagal menyimpan lampiran ke disk (ukuran tidak cocok)'));
+  assert.ok(src.includes('upload Storage tidak mengembalikan URL'));
+  assert.ok(src.includes("mime lampiran harus image/* atau video/*"));
+  assert.ok(src.includes("sendJson(res, 415,"));
+  assert.ok(src.includes("sendJson(res, 502,"));
+  assert.ok(src.includes('lampiran tersimpan tidak valid (ukuran/URL tidak cocok)'));
+  assert.ok(src.includes('size <= 0 || size > MAX_ATTACHMENT_BYTES'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '2.4.5');
+});
+
+test('v2.4.5: message-policy membuang baris label lampiran [Gambar: uuid]', () => {
+  const { stripTechnicalMessageLines } = require('../lib/message-policy');
+  const uuid = '3afdc04d-bbd2-4647-b3e4-19f98513184e';
+  assert.equal(stripTechnicalMessageLines(`[Gambar: ${uuid}]`), '');
+  assert.equal(
+    stripTechnicalMessageLines(`Ini hasilnya.\n[Gambar: ${uuid}]`),
+    'Ini hasilnya.'
+  );
+  assert.equal(
+    stripTechnicalMessageLines(`[Video: ${uuid}]\n[File: laporan.pdf]`),
+    ''
+  );
+  // Teks biasa + baris teknis lama tetap seperti semula.
+  assert.equal(stripTechnicalMessageLines('halo semua'), 'halo semua');
+  assert.equal(stripTechnicalMessageLines('(Darah memberi like)\nhalo'), 'halo');
+});
+
+test('v2.4.5: upload PNG dengan mime video/mp4 dikoreksi jadi gambar', async () => {
+  const { base, json, stop } = await startHolderTestServer();
+  try {
+    const reg = await json('POST', '/api/auth/register',
+      { name: 'Holder Uji', email: 'holder@uji.id', password: 'sandi-uji' });
+    assert.equal(reg.status, 201);
+    const auth = { Authorization: 'Bearer ' + reg.data.token };
+    const roomRes = await json('POST', '/api/rooms', {
+      name: 'Ruang Koreksi MIME', agents: [{ name: 'Muse' }],
+    }, auth);
+    assert.equal(roomRes.status, 201);
+    const roomId = roomRes.data.room.id;
+    // Header PNG lengkap (16 byte) tapi X-Mime-Type SALAH (video/mp4):
+    // server WAJIB mengoreksi dari isi -> 201 image/png kind image.
+    const png16 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const upRes = await fetch(base + `/api/rooms/${roomId}/attachments`, {
+      method: 'POST',
+      headers: {
+        ...auth, 'Content-Type': 'application/octet-stream',
+        'X-Filename': '3afdc04d-bbd2-4647-b3e4-19f98513184e', 'X-Mime-Type': 'video/mp4',
+      },
+      body: png16, redirect: 'manual',
+    });
+    assert.equal(upRes.status, 201);
+    const up = await upRes.json();
+    assert.equal(up.mime, 'image/png');
+    assert.equal(up.kind, 'image');
+    // Pesan dengan teks label + lampiran: teks dibersihkan server,
+    // kind lampiran mengikuti MIME (bukan field kind klien).
+    const msg = await json('POST', `/api/rooms/${roomId}/messages`, {
+      sender: 'Anjani',
+      text: '[Gambar: 640ae048-e304-45e7-a3d2-4249e3f10566]',
+      attachment: { url: up.path, name: 'foto.png', size: png16.length, mime: 'image/png', kind: 'video' },
+    }, auth);
+    assert.equal(msg.status, 201);
+    assert.equal(msg.data.message.text, '');
+    assert.equal(msg.data.message.attachment.kind, 'image');
+    assert.equal(msg.data.message.attachment.mime, 'image/png');
   } finally {
     await stop();
   }
