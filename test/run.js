@@ -226,7 +226,7 @@ test('prompt-template: file hilang / rusak -> template bawaan, source builtin', 
 
 // ---- 6. Tautan agent per-room / halaman ruang (server 2.3.0) ----
 const {
-  AGENT_LINK_TTL_SEC, MAX_AGENT_MESSAGE_CHARS,
+  MAX_AGENT_MESSAGE_CHARS,
   signAgentRoomToken, verifyAgentRoomToken, authorizeAgentRoomPayload,
   validateAgentMessageText, renderAgentRoomPage, renderAgentRoomErrorPage,
 } = require('../lib/agent-room');
@@ -236,15 +236,19 @@ const AGENT_ROOM = {
   agents: [{ id: 'a1', name: 'Sarah' }, { id: 'a2', name: 'Muse' }],
 };
 
-test('agent-room token: terikat room+agent+holder, TTL 60 menit', () => {
+test('agent-room token v2.4.2: TANPA kedaluwarsa waktu — berlaku selama room ada', () => {
   const nowSec = 1_800_000_000;
   const { token, payload, expiresAt } = signAgentRoomToken(
     { roomId: 'room-1', agentName: 'Sarah', userId: 'user-1' }, 'secret-server', { nowSec });
-  assert.equal(AGENT_LINK_TTL_SEC, 3600);
-  assert.equal(payload.exp - payload.iat, 3600);
-  assert.equal(expiresAt, new Date((nowSec + 3600) * 1000).toISOString());
+  // Tidak ada exp + expiresAt null: inilah perbaikan insiden Darah/
+  // Frida (tautan 60 menit mati di tengah kerja, Fork Novel 03:44 WIB).
+  assert.equal('exp' in payload, false);
+  assert.equal(expiresAt, null);
   assert.ok(payload.nonce);
-  const got = verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 60 });
+  // Masih valid 1 tahun kemudian — pencabutan HANYA lewat
+  // authorizeAgentRoomPayload (room/agent/holder terkini), bukan waktu.
+  const got = verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 365 * 86400 });
+  assert.ok(got);
   assert.equal(got.roomId, 'room-1');
   assert.equal(got.agentName, 'Sarah');
   assert.equal(got.userId, 'user-1');
@@ -253,14 +257,27 @@ test('agent-room token: terikat room+agent+holder, TTL 60 menit', () => {
   assert.equal(authorizeAgentRoomPayload(got, { ...AGENT_ROOM, id: 'room-2' }), false);
   assert.equal(authorizeAgentRoomPayload(got, { ...AGENT_ROOM, agents: [{ name: 'Muse' }] }), false);
   assert.equal(authorizeAgentRoomPayload(got, { ...AGENT_ROOM, ownerId: 'user-9', members: ['user-9'] }), false);
+  // Agent dikeluarkan dari room -> token yang sama langsung mati
+  // (inilah "berlaku selama room ada" — tanpa perlu ganti token).
+  assert.equal(authorizeAgentRoomPayload(got, {
+    ...AGENT_ROOM, agents: [{ name: 'Muse' }],
+  }), false);
   // Member (bukan owner) tetap boleh.
   const member = signAgentRoomToken(
     { roomId: 'room-1', agentName: 'Sarah', userId: 'user-2' }, 'secret-server', { nowSec });
   assert.equal(authorizeAgentRoomPayload(
     verifyAgentRoomToken(member.token, 'secret-server', { nowSec }), AGENT_ROOM), true);
+  // Token LAMA (v2.3.x, masih membawa exp via ttlSec) tetap
+  // dihormati exp-nya: hidup sebelum exp, mati sesudahnya.
+  const legacy = signAgentRoomToken(
+    { roomId: 'room-1', agentName: 'Sarah', userId: 'user-1' }, 'secret-server', { nowSec, ttlSec: 3600 });
+  assert.equal(legacy.payload.exp - legacy.payload.iat, 3600);
+  assert.equal(legacy.expiresAt, new Date((nowSec + 3600) * 1000).toISOString());
+  assert.equal(verifyAgentRoomToken(legacy.token, 'secret-server', { nowSec: nowSec + 3599 }).agentName, 'Sarah');
+  assert.equal(verifyAgentRoomToken(legacy.token, 'secret-server', { nowSec: nowSec + 3600 }), null);
 });
 
-test('agent-room token: tamper / secret salah / kedaluwarsa ditolak', () => {
+test('agent-room token: tamper / secret salah ditolak; token tanpa exp tidak mati oleh waktu', () => {
   const nowSec = 1_800_000_000;
   const { token } = signAgentRoomToken(
     { roomId: 'room-1', agentName: 'Sarah', userId: 'user-1' }, 'secret-server', { nowSec });
@@ -269,8 +286,8 @@ test('agent-room token: tamper / secret salah / kedaluwarsa ditolak', () => {
   assert.equal(verifyAgentRoomToken(
     parts[0] + '.' + first + parts[1].slice(1) + '.' + parts[2], 'secret-server', { nowSec }), null);
   assert.equal(verifyAgentRoomToken(token, 'secret-lain', { nowSec }), null);
-  assert.equal(verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 3600 }), null);
-  assert.equal(verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 3599 }).agentName, 'Sarah');
+  assert.equal(verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 3600 }).agentName, 'Sarah');
+  assert.equal(verifyAgentRoomToken(token, 'secret-server', { nowSec: nowSec + 365 * 86400 }).agentName, 'Sarah');
   assert.equal(verifyAgentRoomToken('', 'secret-server', { nowSec }), null);
   assert.equal(verifyAgentRoomToken('bukan.token', 'secret-server', { nowSec }), null);
   assert.equal(verifyAgentRoomToken(null, 'secret-server', { nowSec }), null);
@@ -308,7 +325,9 @@ test('agent-room render: balon terpisah + escape + lampiran + form', () => {
   // Halaman error tidak membawa data room.
   const err = renderAgentRoomErrorPage();
   assert.ok(!err.includes('Ruang'));
-  assert.ok(err.includes('kedaluwarsa'));
+  assert.ok(err.includes('tidak berlaku'));
+  // Halaman room v2.4.2: tidak ada lagi batas 60 menit.
+  assert.ok(html.includes('berlaku selama room ini masih ada'));
 });
 
 test('agent-room teks: kosong / DIAM / SILENCE / terlalu panjang ditolak', () => {
@@ -375,7 +394,10 @@ test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async ()
       if (!health) await new Promise((r) => setTimeout(r, 100));
     }
     assert.ok(health, 'server test tidak naik: ' + childLog);
-    assert.equal(health.version, '2.3.0');
+    assert.equal(health.version, '2.4.2');
+    // Tanpa env Supabase di test ini: storage lampiran = disk (fallback).
+    assert.equal(health.attachmentStorage, 'disk');
+    assert.equal(health.attachmentBucket, null);
 
     const reg = await json('POST', '/api/auth/register',
       { name: 'Holder Uji', email: 'holder@uji.id', password: 'sandi-uji' });
@@ -405,8 +427,9 @@ test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async ()
     assert.equal(link.data.roomId, roomId);
     assert.ok(link.data.path.startsWith('/room/' + roomId + '?token=v1.'));
     assert.equal(link.data.url, base + link.data.path);
-    const ttlMs = Date.parse(link.data.expiresAt) - Date.now();
-    assert.ok(ttlMs > 59 * 60 * 1000 && ttlMs <= 60 * 60 * 1000, 'TTL ~60 menit: ' + ttlMs);
+    // v2.4.2 — tautan agent TANPA kedaluwarsa waktu: expiresAt null.
+    // (Dulu TTL 60 menit — Darah/Frida kehabisan tautan di Fork Novel.)
+    assert.equal(link.data.expiresAt, null);
     assert.ok(!link.text.includes(reg.data.token), 'kredensial holder tidak boleh bocor');
     const token = new URL(link.data.url).searchParams.get('token');
 
@@ -467,6 +490,36 @@ test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async ()
     assert.equal(after.data.messages.length, 3);
     assert.equal(after.data.messages[2].sender, 'Sarah');
     assert.equal(after.data.messages[2].text, 'dari form halaman');
+
+    // v2.4.2 — lampiran: upload (fallback disk di test ini, tanpa
+    // env Supabase) -> unduh lewat URL lama -> tempel ke pesan.
+    // URL Muse mentah DITOLAK sebagai lampiran tersimpan.
+    const upRes = await fetch(base + `/api/rooms/${roomId}/attachments`, {
+      method: 'POST',
+      headers: {
+        ...auth, 'Content-Type': 'application/octet-stream',
+        'X-Filename': 'foto.png', 'X-Mime-Type': 'image/png',
+      },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    });
+    assert.equal(upRes.status, 201);
+    const up = await upRes.json();
+    assert.equal(up.storage, 'disk');
+    assert.ok(up.path.startsWith('/api/rooms/' + roomId + '/attachments/att_'));
+    const dlRes = await fetch(base + up.path);
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Array.from(new Uint8Array(await dlRes.arrayBuffer())), [0x89, 0x50, 0x4e, 0x47]);
+    const msgId = after.data.messages[2].id;
+    const setBad = await json('POST', `/api/rooms/${roomId}/messages/${msgId}/attachment`,
+      { url: 'https://muse.ai/chat/foto.png?sig=kadaluarsa', name: 'foto.png', size: 4, mime: 'image/png', kind: 'image' }, auth);
+    assert.equal(setBad.status, 400);
+    const setOk = await json('POST', `/api/rooms/${roomId}/messages/${msgId}/attachment`,
+      { url: up.path, name: 'foto.png', size: 4, mime: 'image/png', kind: 'image' }, auth);
+    assert.equal(setOk.status, 200);
+    assert.equal(setOk.data.attachment.url, up.path);
+    const afterAtt = await json('GET', '/api/agent-room', undefined, { 'X-Agent-Room-Token': token });
+    assert.equal(afterAtt.data.messages[2].attachment.url, up.path);
   } finally {
     child.kill('SIGTERM');
     await Promise.race([
@@ -476,4 +529,105 @@ test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async ()
     if (child.exitCode === null) child.kill('SIGKILL');
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+
+
+// ---- 7. Lampiran permanen di Supabase Storage (server v2.4.2) ----
+const {
+  DEFAULT_BUCKET, classifyAttachmentUrl, publicUrlFor,
+  createAttachmentStorage,
+} = require('../lib/storage');
+
+const SUPA = { supabaseOrigin: 'https://xyz.supabase.co', bucket: 'room-attachments' };
+
+test('storage: klasifikasi URL lampiran — disk / storage / luar / invalid', () => {
+  assert.equal(classifyAttachmentUrl('/api/rooms/r1/attachments/att_1-a.png', SUPA), 'disk');
+  assert.equal(classifyAttachmentUrl('https://holder.example/api/rooms/r1/attachments/att_1-a.png', SUPA), 'disk');
+  assert.equal(
+    classifyAttachmentUrl('https://xyz.supabase.co/storage/v1/object/public/room-attachments/r1/att_1-a.png', SUPA),
+    'storage');
+  // URL Muse mentah (yang dulu bocor ke balon room) = luar -> ditolak.
+  assert.equal(classifyAttachmentUrl('https://muse.ai/chat/foto.png?sig=abc', SUPA), 'external');
+  assert.equal(classifyAttachmentUrl('https://cdn.muse.ai/x/foto.png', SUPA), 'external');
+  // Host/bucket lain yang meniru path Storage = tetap luar.
+  assert.equal(
+    classifyAttachmentUrl('https://evil.example/storage/v1/object/public/room-attachments/r1/x.png', SUPA),
+    'external');
+  assert.equal(
+    classifyAttachmentUrl('https://xyz.supabase.co/storage/v1/object/public/bucket-lain/r1/x.png', SUPA),
+    'external');
+  assert.equal(classifyAttachmentUrl('javascript:alert(1)', SUPA), 'invalid');
+  assert.equal(classifyAttachmentUrl('', SUPA), 'invalid');
+  assert.equal(classifyAttachmentUrl(null, SUPA), 'invalid');
+  // Tanpa path file (hanya prefix room) = invalid.
+  assert.equal(
+    classifyAttachmentUrl('https://xyz.supabase.co/storage/v1/object/public/room-attachments/r1', SUPA),
+    'invalid');
+});
+
+test('storage: URL publik permanen tanpa expiry', () => {
+  assert.equal(
+    publicUrlFor('room-1', 'att_1-foto.png', SUPA),
+    'https://xyz.supabase.co/storage/v1/object/public/room-attachments/room-1/att_1-foto.png');
+  assert.equal(DEFAULT_BUCKET, 'room-attachments');
+  assert.equal(publicUrlFor('room-1', 'att_1-foto.png', { supabaseOrigin: null }), null);
+});
+
+test('storage: tanpa env Supabase -> tidak terkonfigurasi (fallback disk)', () => {
+  const s = createAttachmentStorage({ fetchImpl: async () => { throw new Error('jangan dipanggil'); } });
+  assert.equal(s.configured, false);
+  assert.equal(s.bucket, 'room-attachments');
+});
+
+test('storage: upload + hapus room lewat REST (mock fetch)', async () => {
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, method: opts && opts.method, body: opts && opts.body });
+    if (String(url).includes('/storage/v1/object/room-attachments/room-9/')) {
+      assert.ok(String(opts.headers.apikey).length > 0, 'apikey harus dikirim');
+      assert.ok(String(opts.headers.Authorization).startsWith('Bearer '), 'Bearer service-role harus dikirim');
+      assert.ok(!String(url).includes('service-role'), 'key TIDAK BOLEH masuk URL');
+      return { ok: true, json: async () => ({}), text: async () => '' };
+    }
+    if (String(url).includes('/storage/v1/object/list/room-attachments')) {
+      return {
+        ok: true,
+        json: async () => [{ name: 'att_1-a.png' }, { name: 'att_2-b.mp4' }],
+        text: async () => '',
+      };
+    }
+    if (String(url).endsWith('/storage/v1/object/room-attachments') && opts.method === 'DELETE') {
+      const body = JSON.parse(opts.body);
+      assert.deepEqual(body.prefixes, ['room-9/att_1-a.png', 'room-9/att_2-b.mp4']);
+      return { ok: true, json: async () => ({}), text: async () => '' };
+    }
+    throw new Error('URL tak terduga: ' + url);
+  };
+  const s = createAttachmentStorage({
+    supabaseUrl: 'https://xyz.supabase.co',
+    serviceRoleKey: 'service-role-uji',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(s.configured, true);
+  const up = await s.upload('room-9', 'att_1-a.png', Buffer.from([1, 2, 3]), 'image/png');
+  assert.equal(up.url, 'https://xyz.supabase.co/storage/v1/object/public/room-attachments/room-9/att_1-a.png');
+  assert.ok(!up.url.includes('sig=') && !up.url.includes('token='), 'URL publik tanpa query expiry');
+  assert.equal(await s.deleteRoom('room-9'), 2);
+  assert.equal(calls.filter((c) => c.method === 'DELETE').length, 1);
+});
+
+test('storage: upload gagal -> throw (pemanggil fallback ke disk)', async () => {
+  const s = createAttachmentStorage({
+    supabaseUrl: 'https://xyz.supabase.co',
+    serviceRoleKey: 'service-role-uji',
+    fetchImpl: async () => ({ ok: false, status: 404, text: async () => 'bucket tidak ada' }),
+  });
+  await assert.rejects(s.upload('room-9', 'att_1-a.png', Buffer.from([1]), 'image/png'), /404/);
+  const s2 = createAttachmentStorage({
+    supabaseUrl: 'https://xyz.supabase.co',
+    serviceRoleKey: 'service-role-uji',
+    fetchImpl: async () => { throw new Error('jaringan putus'); },
+  });
+  assert.equal(await s2.deleteRoom('room-9'), 0);
 });
