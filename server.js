@@ -46,15 +46,23 @@ const { loadPromptTemplate } = require('./lib/prompt-template');
 const {
   createAttachmentStorage, classifyAttachmentUrl,
 } = require('./lib/storage');
-// halaman ruang app 3.2.1 / server 2.3.0 — tautan agent per-room (60 menit): holder
-// membuat tautan untuk satu agent; agent membaca/mengirim pesan lewat
-// halaman HTML /room/:id atau JSON /api/agent-room, tanpa kredensial
-// holder. Logika token/render murni di lib/agent-room.js.
+// halaman ruang app 3.2.1 / server 2.3.0 — tautan agent per-room (tanpa
+// kedaluwarsa waktu sejak v2.4.2): holder membuat tautan untuk satu
+// agent; agent membaca/mengirim pesan lewat halaman HTML /room/:id
+// atau JSON /api/agent-room, tanpa kredensial holder. Logika
+// token/render murni di lib/agent-room.js. v2.4.3: halaman room juga
+// bisa mengunggah gambar/video (CADANGAN — alur utama adalah agent
+// upload di obrolan utamanya dan relay meneruskan ke room lewat
+// /api/rooms/:id/attachments + pesan berlampiran).
 const {
   signAgentRoomToken, verifyAgentRoomToken, authorizeAgentRoomPayload,
-  validateAgentMessageText, renderAgentRoomPage, renderAgentRoomErrorPage,
+  validateAgentMessageText, validateAgentAttachment, parseMultipartFormData,
+  MAX_AGENT_ATTACHMENT_BYTES, renderAgentRoomPage, renderAgentRoomErrorPage,
   buildAgentRoomPath,
 } = require('./lib/agent-room');
+// v2.4.3 — saring teks teknis bocor (jaring pengaman server;
+// penyaring utama tetap relay/app) — lib/message-policy.js.
+const { stripTechnicalMessageLines } = require('./lib/message-policy');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -71,7 +79,7 @@ const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
 // terkonfigurasi dan upload jatuh ke disk lama (fallback v2.6).
 const attachmentStorage = createAttachmentStorage();
 const BRIDGE_TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
-const VERSION = '2.4.2';
+const VERSION = '2.4.3';
 
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -303,7 +311,7 @@ function sendHtml(res, code, html) {
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'none'; img-src 'self' https:; "
+    'Content-Security-Policy': "default-src 'none'; img-src 'self' https:; media-src 'self' https:; "
       + "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   });
   res.end(html);
@@ -339,19 +347,144 @@ async function resolveAgentRoom(req, url, expectedRoomId) {
   if (!authorizeAgentRoomPayload(payload, room)) return null;
   return { payload, room };
 }
+// v2.4.3 — handler gabungan kirim pesan agent, dipakai JSON API
+// /api/agent-room/messages DAN form HTML /room/:id/messages (cadangan).
+// Bodi boleh JSON {text}, urlencoded, atau multipart/form-data
+// (field text opsional + file "attachment", terima juga "file").
+// Bila klien minta JSON (Accept: application/json) atau rutenya JSON
+// API -> balas JSON {ok, message} (201); bila tidak -> 303 kembali
+// ke halaman room. Token dibaca resolveAgentRoom (query ?token= atau
+// header X-Agent-Room-Token) SEBELUM handler ini dipanggil.
+async function handleAgentRoomMessagePost(req, res, url, ctx, roomId, wantsJson) {
+  const token = agentRoomTokenFrom(req, url);
+  const backPath = buildAgentRoomPath(roomId, token);
+  const fail = (code, message) => {
+    if (wantsJson) return sendJson(res, code, { ok: false, error: message });
+    return sendHtml(res, code, renderAgentRoomErrorPage(message, backPath));
+  };
+  const contentType = String(req.headers['content-type'] || '');
+  let raw;
+  try {
+    raw = await readRawBody(req, MAX_AGENT_ATTACHMENT_BYTES + 128 * 1024);
+  } catch (e) {
+    if (e.code === 'TOO_BIG') return fail(413, 'file terlalu besar — maks 10 MB');
+    throw e;
+  }
+  let text = '';
+  let file = null;
+  try {
+    if (/multipart\/form-data/i.test(contentType)) {
+      const parsed = parseMultipartFormData(raw, contentType);
+      text = parsed.fields.get('text') || '';
+      // Field file bernama "attachment" (terima juga "file"); bila
+      // dua-duanya ada, "attachment" menang.
+      file = parsed.files.find((f) => f.name === 'attachment')
+        || parsed.files.find((f) => f.name === 'file') || null;
+      // Browser mengirim bagian file dengan filename="" bila tidak
+      // memilih file — itu berarti tidak ada file, bukan file kosong.
+      if (file && !String(file.filename || '').trim()) file = null;
+    } else if (/application\/json/i.test(contentType)) {
+      if (raw.length) {
+        let b;
+        try { b = JSON.parse(raw.toString('utf8')); } catch (_) {
+          return fail(400, 'body bukan JSON valid');
+        }
+        text = b.text;
+      }
+    } else {
+      const form = new URLSearchParams(raw.toString('utf8'));
+      text = form.get('text');
+    }
+  } catch (e) {
+    if (e.code === 'BAD_MULTIPART' || e.code === 'NO_BOUNDARY') {
+      return fail(400, 'multipart tidak valid: ' + e.message);
+    }
+    throw e;
+  }
+  let attachment = null;
+  if (file) {
+    const v = validateAgentAttachment({ name: file.filename, mime: file.mime, size: file.data.length });
+    if (!v.ok) return fail(v.code === 'TOO_BIG' ? 413 : 400, v.error);
+    try {
+      const stored = await storeRoomAttachment(roomId, file.filename, file.data, file.mime);
+      attachment = stored.attachment;
+    } catch (e) {
+      console.error('[agent-room] simpan lampiran gagal:', e.message);
+      return fail(500, 'gagal menyimpan lampiran');
+    }
+  }
+  const out = await createAgentRoomMessage(ctx.payload, text, attachment);
+  if (out.error) return fail(400, out.error);
+  if (wantsJson) return sendJson(res, 201, { ok: true, message: out.message });
+  res.writeHead(303, {
+    Location: backPath,
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+  });
+  return res.end();
+}
 // Kirim pesan sebagai agent dari token (sender body SELALU diabaikan).
-// Mengembalikan {message} atau {error} untuk teks yang ditolak.
-async function createAgentRoomMessage(payload, rawText) {
-  const v = validateAgentMessageText(rawText);
-  if (!v.ok) return { error: v.error };
+// Mengembalikan {message} atau {error} untuk teks/lampiran yang ditolak.
+// v2.4.3 — attachment opsional (sudah tervalidasi + tersimpan):
+// teks boleh kosong BILA ada lampiran (kirim gambar/video saja);
+// teks yang ada tetap divalidasi (DIAM/SILENCE tetap ditolak).
+async function createAgentRoomMessage(payload, rawText, attachment) {
+  const hasAttachment = Boolean(attachment);
+  // v2.4.3 — buang dulu baris teknis bocor ("(Darah memberi like)")
+  // sebelum validasi: balasan yang isinya HANYA catatan teknis tidak
+  // boleh masuk room sebagai pesan.
+  const cleaned = stripTechnicalMessageLines(rawText);
+  if (!cleaned && !hasAttachment) {
+    const hadText = String(rawText == null ? '' : rawText).trim();
+    if (hadText) return { error: 'pesan hanya berisi teks teknis/sistem — tidak dikirim' };
+  }
+  const text = cleaned;
+  if (hasAttachment && !text) {
+    // Lampiran saja, tanpa teks — sah (mis. agent kirim gambar/video
+    // tanpa caption; relay juga meneruskan pesan lampiran-saja).
+  } else {
+    const v = validateAgentMessageText(text);
+    if (!v.ok) return { error: v.error };
+  }
   const msg = {
     id: uid('msg'), roomId: payload.roomId, sender: payload.agentName,
-    text: v.text, ts: nowIso(), kind: 'chat', attachment: null,
+    text, ts: nowIso(), kind: 'chat', attachment: attachment || null,
   };
   const stored = await store.createMessage(msg);
   const message = stored || msg;
   broadcast(payload.roomId, { type: 'message', message });
   return { message };
+}
+// v2.4.3 — simpan SATU file lampiran room (dipakai endpoint holder
+// /api/rooms/:id/attachments DAN upload agent /room/:id/messages):
+// tujuan UTAMA Supabase Storage (URL publik permanen), gagal Storage
+// -> fallback disk lama (v2.6). Mengembalikan objek lampiran siap
+// simpan ke pesan {kind, name, size, mime, url} + info storage.
+async function storeRoomAttachment(roomId, filename, buf, mime) {
+  const safeName = safeFilename(filename);
+  const diskName = uid('att') + '-' + safeName;
+  const lowerMime = String(mime || 'application/octet-stream').toLowerCase();
+  const kind = lowerMime.startsWith('image/') ? 'image'
+    : lowerMime.startsWith('video/') ? 'video' : 'file';
+  if (attachmentStorage.configured) {
+    try {
+      const stored = await attachmentStorage.upload(roomId, diskName, buf, mime);
+      return {
+        attachment: { kind, name: safeName, size: buf.length, mime, url: stored.url },
+        storage: 'supabase',
+      };
+    } catch (e) {
+      console.error('[attachments] upload Storage gagal, fallback disk:', e.message);
+    }
+  }
+  const roomAttachDir = path.join(ATTACH_DIR, roomId);
+  fs.mkdirSync(roomAttachDir, { recursive: true });
+  fs.writeFileSync(path.join(roomAttachDir, diskName), buf);
+  const relPath = '/api/rooms/' + roomId + '/attachments/' + diskName;
+  return {
+    attachment: { kind, name: safeName, size: buf.length, mime, url: relPath },
+    storage: 'disk',
+  };
 }
 async function roomOr404(res, id) {
   const r = await store.findRoom(id);
@@ -385,7 +518,7 @@ function sanitizeAttachment(a) {
   }
   const size = Number(a.size);
   if (!Number.isFinite(size) || size < 0 || size > MAX_ATTACHMENT_BYTES) return null;
-  const attKind = a.kind === 'image' ? 'image' : 'file';
+  const attKind = a.kind === 'image' ? 'image' : a.kind === 'video' ? 'video' : 'file';
   return {
     kind: attKind,
     name: safeFilename(a.name || 'dokumen'),
@@ -696,10 +829,18 @@ const server = http.createServer(async (req, res) => {
         const b = await readBody(req);
         const t = await store.findTask(b.taskId);
         if (!t) return sendJson(res, 404, { ok: false, error: 'tugas tidak ditemukan: ' + (b.taskId || '(kosong)') });
-        if (!String(b.result || '').trim()) return sendJson(res, 400, { ok: false, error: 'result wajib diisi' });
-        const text = (b.summary ? String(b.summary).trim() + '\n\n' : '') + String(b.result).trim();
+        // v2.4.3 — media dua arah: hasil tugas boleh membawa lampiran
+        // (mis. agent menghasilkan gambar sebagai deliverable); teks
+        // hasil boleh kosong BILA ada lampiran. Baris teknis bocor
+        // ("(Darah memberi like)") dibuang sebelum disimpan.
+        const attachment = sanitizeAttachment(b.attachment);
+        const resultText = stripTechnicalMessageLines(b.result);
+        if (!resultText && !attachment) {
+          return sendJson(res, 400, { ok: false, error: 'result wajib diisi (atau sertakan lampiran)' });
+        }
+        const text = (b.summary ? String(b.summary).trim() + '\n\n' : '') + resultText;
         const sender = String(b.owner || t.owner || 'Muse').trim() || 'Muse';
-        const msg = { id: uid('msg'), roomId: t.roomId, sender, text, ts: nowIso(), kind: 'chat' };
+        const msg = { id: uid('msg'), roomId: t.roomId, sender, text, ts: nowIso(), kind: 'chat', attachment };
         await store.createMessage(msg);
         const updated = await store.updateTask(t.id, { status: 'DONE', updatedAt: nowIso() });
         broadcast(t.roomId, { type: 'message', message: msg });
@@ -710,12 +851,31 @@ const server = http.createServer(async (req, res) => {
         const b = await readBody(req);
         const room = await store.findRoom(b.roomId);
         if (!room) return sendJson(res, 404, { ok: false, error: 'room tidak ditemukan: ' + (b.roomId || '(kosong)') });
-        if (!String(b.text || '').trim()) return sendJson(res, 400, { ok: false, error: 'text wajib diisi' });
+        // v2.4.3 — MEDIA DUA ARAH (perbaikan inti insiden 04:55 WIB):
+        // jalur relay ini SEBELUMNYA hanya teks (tanpa field
+        // attachment, teks kosong -> 400), jadi gambar/video yang
+        // agent unggah di obrolan utamanya tidak bisa diteruskan
+        // relay sebagai lampiran — hanya jadi teks. Kini menerima
+        // {text?, attachment?} (attachment sudah diunggah lewat
+        // POST /api/rooms/:id/attachments lalu ditempel di sini,
+        // dibersihkan sanitizeAttachment seperti jalur holder).
+        // Pesan lampiran-saja (tanpa teks) diizinkan; baris teknis
+        // bocor ("(Darah memberi like)") dibuang, dan pesan yang
+        // isinya HANYA teks teknis dibuang diam-diam (200 dropped)
+        // supaya relay tidak retry.
+        const attachment = sanitizeAttachment(b.attachment);
+        const text = stripTechnicalMessageLines(b.text);
+        if (!text && !attachment) {
+          if (String(b.text || '').trim()) {
+            return sendJson(res, 200, { ok: true, dropped: true, reason: 'pesan hanya berisi teks teknis/sistem' });
+          }
+          return sendJson(res, 400, { ok: false, error: 'text wajib diisi (atau sertakan lampiran)' });
+        }
         const sender = String(b.sender || 'Muse').trim() || 'Muse';
         if (!agentNames(room).includes(sender)) {
           return sendJson(res, 400, { ok: false, error: 'agent "' + sender + '" tidak ada di ruangan ' + room.id + ' (agent: ' + agentNames(room).join(', ') + ')' });
         }
-        const msg = { id: uid('msg'), roomId: room.id, sender, text: String(b.text).trim(), ts: nowIso(), kind: 'chat' };
+        const msg = { id: uid('msg'), roomId: room.id, sender, text, ts: nowIso(), kind: 'chat', attachment };
         await store.createMessage(msg);
         broadcast(room.id, { type: 'message', message: msg });
         return sendJson(res, 201, { ok: true, message: msg });
@@ -724,10 +884,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- tautan agent per-room (halaman ruang): halaman HTML + JSON API ----
-    // Auth = token tautan 60 menit (?token= atau header
+    // Auth = token tautan tanpa kedaluwarsa waktu (?token= atau header
     // X-Agent-Room-Token), terikat roomId+agentName+userId holder.
-    // Token salah/kedaluwarsa/room tak cocok/agent atau holder bukan
-    // lagi anggota -> 401 TANPA data room.
+    // Token salah/room tak cocok/agent atau holder bukan lagi anggota
+    // -> 401 TANPA data room.
     if (p === '/api/agent-room' && req.method === 'GET') {
       const ctx = await resolveAgentRoom(req, url);
       if (!ctx) return sendJson(res, 401, { ok: false, error: 'tautan agent tidak valid atau sudah kedaluwarsa' });
@@ -743,11 +903,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/agent-room/messages' && req.method === 'POST') {
       const ctx = await resolveAgentRoom(req, url);
       if (!ctx) return sendJson(res, 401, { ok: false, error: 'tautan agent tidak valid atau sudah kedaluwarsa' });
-      const b = await readBody(req);
-      // sender dari body diabaikan — pengirim selalu agentName token.
-      const out = await createAgentRoomMessage(ctx.payload, b.text);
-      if (out.error) return sendJson(res, 400, { ok: false, error: out.error });
-      return sendJson(res, 201, { ok: true, message: out.message });
+      // JSON, urlencoded, atau multipart — selalu balas JSON di sini.
+      return handleAgentRoomMessagePost(req, res, url, ctx, ctx.payload.roomId, true);
     }
     const agentPage = p.match(/^\/room\/([^/]+)$/);
     if (agentPage && req.method === 'GET') {
@@ -767,28 +924,11 @@ const server = http.createServer(async (req, res) => {
       const roomId = decodeURIComponent(agentForm[1]);
       const ctx = await resolveAgentRoom(req, url, roomId);
       if (!ctx) return sendHtml(res, 401, renderAgentRoomErrorPage());
-      let raw;
-      try {
-        raw = await readRawBody(req, 128 * 1024);
-      } catch (e) {
-        if (e.code === 'TOO_BIG') {
-          return sendHtml(res, 413, renderAgentRoomErrorPage(
-            'Pesan terlalu panjang.', buildAgentRoomPath(roomId, agentRoomTokenFrom(req, url))));
-        }
-        throw e;
-      }
-      const form = new URLSearchParams(raw.toString('utf8'));
-      const out = await createAgentRoomMessage(ctx.payload, form.get('text'));
-      if (out.error) {
-        return sendHtml(res, 400, renderAgentRoomErrorPage(
-          out.error, buildAgentRoomPath(roomId, agentRoomTokenFrom(req, url))));
-      }
-      res.writeHead(303, {
-        Location: buildAgentRoomPath(roomId, agentRoomTokenFrom(req, url)),
-        'Cache-Control': 'no-store',
-        'Referrer-Policy': 'no-referrer',
-      });
-      return res.end();
+      // Cadangan (halaman room): form teks/urlencoded atau multipart
+      // dengan lampiran -> 303 kembali ke halaman; bila klien minta
+      // JSON (Accept: application/json) -> balas JSON {ok, message}.
+      const wantsJson = String(req.headers.accept || '').includes('application/json');
+      return handleAgentRoomMessagePost(req, res, url, ctx, roomId, wantsJson);
     }
 
     // ---- unduh lampiran room (PUBLIK lewat URL yang tidak bisa ditebak) ----
@@ -1080,15 +1220,21 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, messages: list });
       }
       // POST /api/rooms/:id/messages {sender?, text, attachment?}
+      // v2.4.3 — pesan lampiran-saja (tanpa teks) DIIZINKAN: relay
+      // meneruskan gambar/video yang agent unggah di obrolan utamanya
+      // sebagai pesan berlampiran tanpa caption. Tanpa teks DAN tanpa
+      // lampiran tetap 400. Slash command hanya jalan bila ada teks.
       if (rest === '/messages' && req.method === 'POST') {
         const b = await readBody(req);
         const sender = String(b.sender || user.name || '').trim();
         const text = String(b.text || '').trim();
         if (!sender) return sendJson(res, 400, { ok: false, error: 'sender wajib diisi' });
-        if (!text) return sendJson(res, 400, { ok: false, error: 'text wajib diisi' });
         // v2.6 — lampiran (sudah diunggah dulu lewat endpoint di
         // bawah; di sini hanya ditempelkan ke pesan).
         const attachment = sanitizeAttachment(b.attachment);
+        if (!text && !attachment) {
+          return sendJson(res, 400, { ok: false, error: 'text wajib diisi (atau sertakan lampiran)' });
+        }
         const msg = { id: uid('msg'), roomId, sender, text, ts: nowIso(), kind: 'chat', attachment };
         const stored = await store.createMessage(msg);
         let reply = null;
@@ -1106,9 +1252,13 @@ const server = http.createServer(async (req, res) => {
       // POST /api/rooms/:id/attachments — unggah file lampiran room
       // (v2.6). Bodi MENTAH (bukan JSON/multipart): header
       // X-Filename + X-Mime-Type. Batas 10 MB (413 bila lebih).
-      // Disimpan di disk server (data/attachments/<roomId>/), pola
-      // yang sama seperti KB docs. Kembalikan path relatif — aplikasi
-      // membangun URL absolut dari alamat servernya sendiri.
+      // v2.4.3 — endpoint INI adalah jalur UTAMA relay: agent mengunggah
+      // gambar/video di obrolan utamanya, relay mengunduhnya lalu
+      // mengunggah ke sini (Bearer holder), kemudian menempelkan URL
+      // permanennya ke pesan (POST .../messages {attachment}). Jangan
+      // ubah kontrak endpoint ini tanpa koordinasi dengan tim relay.
+      // Disimpan permanen di Supabase Storage (atau fallback disk) lewat
+      // storeRoomAttachment — kembalikan path relatif + URL absolut.
       if (rest === '/attachments' && req.method === 'POST') {
         const filename = safeFilename(req.headers['x-filename'] || 'dokumen');
         const mime = String(req.headers['x-mime-type'] || 'application/octet-stream').slice(0, 200);
@@ -1127,30 +1277,12 @@ const server = http.createServer(async (req, res) => {
         if (buf.length > MAX_ATTACHMENT_BYTES) {
           return sendJson(res, 413, { ok: false, error: 'file terlalu besar — maks 10 MB' });
         }
-        const diskName = uid('att') + '-' + filename;
-        const kind = mime.toLowerCase().startsWith('image/') ? 'image' : 'file';
-        // v2.4.2 — tujuan UTAMA: Supabase Storage (URL publik permanen,
-        // tanpa expiry, hidup selama room ada). Gagal Storage -> jatuh
-        // ke disk lama (v2.6) supaya upload tetap berhasil; kegagalan
-        // Storage dicatat di log server (tanpa isi file / kredensial).
-        if (attachmentStorage.configured) {
-          try {
-            const stored = await attachmentStorage.upload(roomId, diskName, buf, mime);
-            return sendJson(res, 201, {
-              ok: true, path: stored.url, url: stored.url,
-              name: filename, size: buf.length, mime, kind, storage: 'supabase',
-            });
-          } catch (e) {
-            console.error('[attachments] upload Storage gagal, fallback disk:', e.message);
-          }
-        }
-        const roomAttachDir = path.join(ATTACH_DIR, roomId);
-        fs.mkdirSync(roomAttachDir, { recursive: true });
-        fs.writeFileSync(path.join(roomAttachDir, diskName), buf);
-        const relPath = '/api/rooms/' + roomId + '/attachments/' + diskName;
+        const stored = await storeRoomAttachment(roomId, filename, buf, mime);
+        const a = stored.attachment;
         return sendJson(res, 201, {
-          ok: true, path: relPath, name: filename, size: buf.length, mime, kind,
-          storage: 'disk',
+          ok: true, path: a.url, url: a.url,
+          name: a.name, size: a.size, mime: a.mime, kind: a.kind,
+          storage: stored.storage,
         });
       }
 
