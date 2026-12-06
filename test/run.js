@@ -394,7 +394,7 @@ test('agent-room HTTP: agent-link, halaman, JSON API, form, penolakan', async ()
       if (!health) await new Promise((r) => setTimeout(r, 100));
     }
     assert.ok(health, 'server test tidak naik: ' + childLog);
-    assert.equal(health.version, '2.4.2');
+    assert.equal(health.version, '2.4.3');
     // Tanpa env Supabase di test ini: storage lampiran = disk (fallback).
     assert.equal(health.attachmentStorage, 'disk');
     assert.equal(health.attachmentBucket, null);
@@ -630,4 +630,417 @@ test('storage: upload gagal -> throw (pemanggil fallback ke disk)', async () => 
     fetchImpl: async () => { throw new Error('jaringan putus'); },
   });
   assert.equal(await s2.deleteRoom('room-9'), 0);
+});
+
+// ---- 8. Media dua arah + saring teks teknis bocor (server v2.4.3) ----
+// Insiden 2026-12-07 04:55 WIB: relay hanya bisa mengirim teks +
+// "(Darah memberi like)" bocor masuk room. Alur UTAMA: agent upload
+// gambar/video di obrolan utamanya, relay meneruskan sebagai lampiran
+// (POST /api/rooms/:id/attachments lalu /api/bridge/message atau
+// /api/bridge/result dengan {attachment}). Halaman room hanya CADANGAN
+// (tetap punya tombol upload yang jelas + berfungsi).
+const {
+  MAX_AGENT_ATTACHMENT_BYTES,
+  validateAgentAttachment, parseMultipartFormData, renderAttachment,
+} = require('../lib/agent-room');
+const { isTechnicalLine, stripTechnicalMessageLines } = require('../lib/message-policy');
+
+test('agent-room 2.4.3: validasi lampiran — gambar + video mp4/webm/quicktime saja', () => {
+  assert.deepEqual(validateAgentAttachment({ name: 'foto.png', mime: 'image/png', size: 100 }), { ok: true, kind: 'image' });
+  assert.deepEqual(validateAgentAttachment({ name: 'foto.svg', mime: 'image/svg+xml', size: 100 }), { ok: true, kind: 'image' });
+  assert.deepEqual(validateAgentAttachment({ name: 'klip.mp4', mime: 'video/mp4', size: 100 }), { ok: true, kind: 'video' });
+  assert.deepEqual(validateAgentAttachment({ name: 'klip.webm', mime: 'video/webm', size: 100 }), { ok: true, kind: 'video' });
+  assert.deepEqual(validateAgentAttachment({ name: 'klip.mov', mime: 'video/quicktime', size: 100 }), { ok: true, kind: 'video' });
+  assert.equal(validateAgentAttachment({ name: 'dok.pdf', mime: 'application/pdf', size: 100 }).ok, false);
+  assert.equal(validateAgentAttachment({ name: 'jahat.html', mime: 'text/html', size: 100 }).ok, false);
+  assert.equal(validateAgentAttachment({ name: 'klip.avi', mime: 'video/x-msvideo', size: 100 }).ok, false);
+  assert.equal(validateAgentAttachment({ name: 'kosong.png', mime: 'image/png', size: 0 }).ok, false);
+  assert.equal(validateAgentAttachment({ name: '', mime: 'image/png', size: 100 }).ok, false);
+  assert.equal(validateAgentAttachment({ name: 'besar.png', mime: 'image/png', size: MAX_AGENT_ATTACHMENT_BYTES }).ok, true);
+  assert.equal(validateAgentAttachment({ name: 'besar.png', mime: 'image/png', size: MAX_AGENT_ATTACHMENT_BYTES + 1 }).ok, false);
+  assert.equal(validateAgentAttachment({ name: 'besar.png', mime: 'image/png', size: MAX_AGENT_ATTACHMENT_BYTES + 1 }).code, 'TOO_BIG');
+  assert.equal(validateAgentAttachment(null).ok, false);
+  assert.equal(MAX_AGENT_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+});
+
+test('agent-room 2.4.3: parser multipart — field teks + file biner utuh', () => {
+  const boundary = '----test-boundary-1234';
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0d, 0x0a]);
+  const body = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="text"\r\n\r\n halo room \r\n`, 'utf8'),
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="attachment"; filename="../../etc/foto.png"\r\nContent-Type: image/png\r\n\r\n`, 'latin1'),
+    png,
+    Buffer.from(`\r\n--${boundary}--\r\n`, 'latin1'),
+  ]);
+  const out = parseMultipartFormData(body, `multipart/form-data; boundary=${boundary}`);
+  assert.equal(out.fields.get('text'), ' halo room ');
+  assert.equal(out.files.length, 1);
+  assert.equal(out.files[0].name, 'attachment');
+  // Nama file dipertahankan apa adanya di parser; path traversal
+  // dibuang server (safeFilename + nama uid) sebelum disimpan.
+  assert.equal(out.files[0].filename, '../../etc/foto.png');
+  assert.equal(out.files[0].mime, 'image/png');
+  assert.deepEqual(out.files[0].data, png);
+  // Field file bernama "file" juga dikenali sebagai file.
+  const body2 = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="klip.mp4"\r\nContent-Type: video/mp4\r\n\r\n`, 'latin1'),
+    Buffer.from([0, 0, 0, 1]),
+    Buffer.from(`\r\n--${boundary}--\r\n`, 'latin1'),
+  ]);
+  const out2 = parseMultipartFormData(body2, `multipart/form-data; boundary="${boundary}"`);
+  assert.equal(out2.files[0].name, 'file');
+  assert.equal(out2.files[0].mime, 'video/mp4');
+  // Bukan multipart / boundary hilang -> throw berkode.
+  assert.throws(() => parseMultipartFormData(body, 'application/json'), /bukan multipart/);
+  assert.throws(() => parseMultipartFormData(Buffer.from('bukan multipart'), `multipart/form-data; boundary=${boundary}`), /boundary multipart tidak ditemukan/);
+});
+
+test('agent-room 2.4.3: render — video jadi <video>, form upload jelas + terlihat', () => {
+  const video = renderAttachment({
+    kind: 'video', name: 'klip.mp4', mime: 'video/mp4',
+    url: '/api/rooms/r1/attachments/att_1-klip.mp4',
+  });
+  assert.ok(video.includes('<video controls preload="metadata" src="/api/rooms/r1/attachments/att_1-klip.mp4">'));
+  assert.ok(video.includes('<a href="/api/rooms/r1/attachments/att_1-klip.mp4">klip.mp4</a>'));
+  const html = renderAgentRoomPage({
+    room: AGENT_ROOM, agentName: 'Sarah', token: 'tok-uji',
+    messages: [{
+      id: 'm1', sender: 'Sarah', text: '', ts: '2026-12-06T00:00:00Z',
+      attachment: { kind: 'video', name: 'klip.mp4', mime: 'video/mp4', url: '/api/rooms/r1/attachments/att_1-klip.mp4' },
+    }],
+  });
+  assert.ok(html.includes('<video controls'), 'lampiran video harus tampil sebagai pemutar');
+  // Tombol upload CADANGAN: form multipart + input file yang JELAS
+  // dan TERLIHAT (label + accept), bukan tersembunyi.
+  assert.ok(html.includes('enctype="multipart/form-data"'));
+  assert.ok(html.includes('type="file" name="attachment"'));
+  assert.ok(html.includes('Unggah gambar / video'));
+  assert.ok(html.includes('accept="image/*,video/mp4,video/webm,video/quicktime"'));
+  assert.ok(html.includes('maks 10 MB'));
+  // Teks boleh kosong bila ada lampiran: textarea TIDAK required lagi.
+  assert.ok(!html.includes('<textarea id="text" name="text" maxlength="20000" required>'));
+  assert.ok(html.includes('Cadangan'));
+});
+
+test('message-policy 2.4.3: baris teknis bocor dibuang, teks biasa utuh', () => {
+  // Contoh insiden: "(Darah memberi like)" ikut diteruskan ke room.
+  assert.equal(isTechnicalLine('(Darah memberi like)'), true);
+  assert.equal(isTechnicalLine('(Sarah menyukai pesan ini)'), true);
+  assert.equal(isTechnicalLine('(Muse memberi suka)'), true);
+  assert.equal(isTechnicalLine('(Frida memberi reaksi)'), true);
+  assert.equal(isTechnicalLine('(Darah sedang mengetik...)'), true);
+  assert.equal(isTechnicalLine('(Anjani bergabung ke room)'), true);
+  assert.equal(isTechnicalLine('(Darah keluar dari room)'), true);
+  assert.equal(isTechnicalLine('halo semua'), false);
+  assert.equal(isTechnicalLine('aku suka like foto itu'), false);
+  assert.equal(isTechnicalLine('(catatan: cek lagi besok)'), false);
+  assert.equal(isTechnicalLine('Darah memberi like'), false); // tanpa kurung = teks biasa
+  assert.equal(isTechnicalLine(''), false);
+  assert.equal(stripTechnicalMessageLines('(Darah memberi like)'), '');
+  assert.equal(stripTechnicalMessageLines('halo\n(Darah memberi like)\nlanjut ya'), 'halo\nlanjut ya');
+  assert.equal(
+    stripTechnicalMessageLines('(Sarah menyukai pesan ini)\ncek gambar ini\n(Darah sedang mengetik...)'),
+    'cek gambar ini');
+  assert.equal(stripTechnicalMessageLines('aku suka like foto itu (bagus!)'), 'aku suka like foto itu (bagus!)');
+});
+
+// Helper spawn server uji (dipakai test HTTP 2.4.3 di bawah) — salin
+// server ke folder sementara (store json sementara), data asli aman.
+async function startHolderTestServer() {
+  const os = require('node:os');
+  const net = require('node:net');
+  const { spawn } = require('node:child_process');
+  const src = path.join(__dirname, '..');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-holder-243-'));
+  for (const f of ['server.js', 'package.json', 'prompt-template.json']) {
+    fs.copyFileSync(path.join(src, f), path.join(tmp, f));
+  }
+  for (const d of ['lib', 'store', 'public']) {
+    fs.cpSync(path.join(src, d), path.join(tmp, d), { recursive: true });
+  }
+  const port = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+    s.on('error', reject);
+  });
+  const base = 'http://127.0.0.1:' + port;
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: tmp,
+    env: {
+      ...process.env, PORT: String(port), HOST: '127.0.0.1',
+      HOLDER_STORE: 'json', JWT_SECRET: 'secret-test-243',
+      HOLDER_BRIDGE_TOKEN: 'bridge-test',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let childLog = '';
+  child.stdout.on('data', (c) => { childLog += c; });
+  child.stderr.on('data', (c) => { childLog += c; });
+  const json = async (method, urlPath, body, headers) => {
+    const res = await fetch(base + urlPath, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(headers || {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'manual',
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) { /* HTML */ }
+    return { status: res.status, headers: res.headers, text, data };
+  };
+  let health = null;
+  for (let i = 0; i < 50 && !health; i++) {
+    try {
+      const r = await json('GET', '/health');
+      if (r.status === 200) health = r.data;
+    } catch (_) { /* belum naik */ }
+    if (!health) await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(health, 'server test 2.4.3 tidak naik: ' + childLog);
+  assert.equal(health.version, '2.4.3');
+  const stop = async () => {
+    child.kill('SIGTERM');
+    await Promise.race([
+      new Promise((r) => child.once('exit', r)),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]);
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  };
+  return { base, json, stop };
+}
+
+function multipartBody(boundary, parts) {
+  const chunks = [];
+  for (const p of parts) {
+    chunks.push(Buffer.from(`--${boundary}\r\n`, 'latin1'));
+    let disp = `Content-Disposition: form-data; name="${p.name}"`;
+    if (p.filename !== undefined) disp += `; filename="${p.filename}"`;
+    chunks.push(Buffer.from(disp + '\r\n', 'latin1'));
+    if (p.mime) chunks.push(Buffer.from(`Content-Type: ${p.mime}\r\n`, 'latin1'));
+    chunks.push(Buffer.from('\r\n', 'latin1'));
+    chunks.push(Buffer.isBuffer(p.data) ? p.data : Buffer.from(String(p.data ?? ''), 'utf8'));
+    chunks.push(Buffer.from('\r\n', 'latin1'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'latin1'));
+  return Buffer.concat(chunks);
+}
+
+test('relay media dua arah HTTP 2.4.3: bridge + holder + agent-room multipart', async () => {
+  const { base, json, stop } = await startHolderTestServer();
+  try {
+    const reg = await json('POST', '/api/auth/register',
+      { name: 'Holder Uji', email: 'holder243@uji.id', password: 'sandi-uji' });
+    assert.equal(reg.status, 201);
+    const auth = { Authorization: 'Bearer ' + reg.data.token };
+    const bridge = { 'X-Muse-Bridge-Token': 'bridge-test' };
+    const roomRes = await json('POST', '/api/rooms', {
+      name: 'Ruang Relay 2.4.3',
+      agents: [{ name: 'Muse' }, { name: 'Sarah', role: 'Riset' }],
+    }, auth);
+    assert.equal(roomRes.status, 201);
+    const roomId = roomRes.data.room.id;
+
+    // Buat tugas untuk jalur /api/bridge/result.
+    const taskRes = await json('POST', `/api/rooms/${roomId}/tasks`,
+      { title: 'Buat gambar kucing', owner: 'Sarah' }, auth);
+    assert.equal(taskRes.status, 201);
+    const taskId = taskRes.data.task.id;
+
+    // 1) RELAY: upload gambar (holder Bearer) -> 201, kind image.
+    const upRes = await fetch(base + `/api/rooms/${roomId}/attachments`, {
+      method: 'POST',
+      headers: {
+        ...auth, 'Content-Type': 'application/octet-stream',
+        'X-Filename': 'kucing.png', 'X-Mime-Type': 'image/png',
+      },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]),
+    });
+    assert.equal(upRes.status, 201);
+    const up = await upRes.json();
+    assert.equal(up.kind, 'image');
+    assert.equal(up.storage, 'disk'); // tanpa env Supabase di test
+    assert.ok(up.url.startsWith('/api/rooms/' + roomId + '/attachments/att_'));
+
+    // Upload video -> kind video (bukan lagi 'file').
+    const upVid = await (await fetch(base + `/api/rooms/${roomId}/attachments`, {
+      method: 'POST',
+      headers: {
+        ...auth, 'Content-Type': 'application/octet-stream',
+        'X-Filename': 'klip.mp4', 'X-Mime-Type': 'video/mp4',
+      },
+      body: Buffer.from([0, 0, 0, 1, 2]),
+    })).json();
+    assert.equal(upVid.kind, 'video');
+
+    const imgAtt = { kind: 'image', name: 'kucing.png', size: 7, mime: 'image/png', url: up.url };
+
+    // 2) RELAY agent->room: /api/bridge/message teks + lampiran -> 201.
+    const bridged = await json('POST', '/api/bridge/message',
+      { roomId, sender: 'Sarah', text: 'ini gambarnya', attachment: imgAtt }, bridge);
+    assert.equal(bridged.status, 201);
+    assert.equal(bridged.data.message.sender, 'Sarah');
+    assert.equal(bridged.data.message.attachment.url, up.url);
+    assert.equal(bridged.data.message.attachment.kind, 'image');
+
+    // 3) RELAY lampiran-saja (tanpa teks) -> 201, bukan 400.
+    const bridgedOnly = await json('POST', '/api/bridge/message',
+      { roomId, sender: 'Sarah', attachment: imgAtt }, bridge);
+    assert.equal(bridgedOnly.status, 201);
+    assert.equal(bridgedOnly.data.message.text, '');
+    assert.equal(bridgedOnly.data.message.attachment.url, up.url);
+
+    // 4) RELAY saring bocor: teks HANYA "(Darah memberi like)" ->
+    // 200 dropped, TIDAK masuk room (tanpa retry).
+    const before = (await json('GET', `/api/rooms/${roomId}/messages`, undefined, auth)).data.messages.length;
+    const dropped = await json('POST', '/api/bridge/message',
+      { roomId, sender: 'Sarah', text: '(Darah memberi like)' }, bridge);
+    assert.equal(dropped.status, 200);
+    assert.equal(dropped.data.dropped, true);
+    const afterDrop = (await json('GET', `/api/rooms/${roomId}/messages`, undefined, auth)).data.messages.length;
+    assert.equal(afterDrop, before);
+
+    // 5) RELAY teks campur baris teknis -> 201, baris teknis dibuang.
+    const mixed = await json('POST', '/api/bridge/message',
+      { roomId, sender: 'Sarah', text: 'halo semua\n(Darah memberi like)\nlihat gambar di atas' }, bridge);
+    assert.equal(mixed.status, 201);
+    assert.equal(mixed.data.message.text, 'halo semua\nlihat gambar di atas');
+
+    // 6) RELAY tolak URL luar sebagai lampiran tersimpan (tetap teks).
+    const ext = await json('POST', '/api/bridge/message',
+      { roomId, sender: 'Sarah', text: 'foto', attachment: { kind: 'image', name: 'x.png', size: 4, mime: 'image/png', url: 'https://muse.ai/chat/foto.png?sig=abc' } }, bridge);
+    assert.equal(ext.status, 201);
+    assert.equal(ext.data.message.attachment, null);
+
+    // 7) RELAY hasil tugas berlampiran -> 200, pesan punya attachment.
+    const result = await json('POST', '/api/bridge/result',
+      { taskId, owner: 'Sarah', result: 'selesai, gambar terlampir', attachment: imgAtt }, bridge);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.task.status, 'DONE');
+    assert.equal(result.data.message.attachment.url, up.url);
+
+    // 8) HOLDER pesan lampiran-saja -> 201; tanpa teks+tanpa lampiran -> 400.
+    const holderOnly = await json('POST', `/api/rooms/${roomId}/messages`,
+      { sender: 'Holder Uji', attachment: imgAtt }, auth);
+    assert.equal(holderOnly.status, 201);
+    assert.equal(holderOnly.data.message.text, '');
+    assert.equal((await json('POST', `/api/rooms/${roomId}/messages`,
+      { sender: 'Holder Uji', text: '   ' }, auth)).status, 400);
+
+    // 9) HOLDER -> agent lewat rooms-state: pesan berlampiran ikut
+    // (inilah yang dibaca relay untuk prompt; URL lampiran ada).
+    const state = await json('GET', '/api/bridge/rooms-state', undefined, bridge);
+    assert.equal(state.status, 200);
+    const roomState = state.data.rooms.find((r) => r.room.id === roomId);
+    assert.ok(roomState.messages.some((m) => m.attachment && m.attachment.url === up.url));
+
+    // 10) AGENT-ROOM multipart (cadangan): gambar + teks -> 303,
+    // pesan punya attachment, halaman menampilkan <img>.
+    const link = await json('POST', `/api/rooms/${roomId}/agent-link`, { agentName: 'Sarah' }, auth);
+    const token = new URL(link.data.url).searchParams.get('token');
+    const b1 = '----b1-' + Date.now();
+    const form1 = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b1}` },
+      body: multipartBody(b1, [
+        { name: 'text', data: 'dari halaman room' },
+        { name: 'attachment', filename: 'foto2.png', mime: 'image/png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 9]) },
+      ]),
+      redirect: 'manual',
+    });
+    assert.equal(form1.status, 303);
+    const page = await json('GET', link.data.path);
+    assert.equal(page.status, 200);
+    assert.ok(page.text.includes('<img src="/api/rooms/' + roomId + '/attachments/att_'));
+    assert.ok(page.text.includes('dari halaman room'));
+
+    // 11) AGENT-ROOM multipart video tanpa teks, minta JSON -> 201
+    // {ok, message} (bukan 303); halaman menampilkan <video>.
+    const b2 = '----b2-' + Date.now();
+    const form2 = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${b2}`,
+        Accept: 'application/json',
+      },
+      body: multipartBody(b2, [
+        { name: 'attachment', filename: 'klip2.mp4', mime: 'video/mp4', data: Buffer.from([0, 0, 0, 2]) },
+      ]),
+      redirect: 'manual',
+    });
+    assert.equal(form2.status, 201);
+    const form2Json = await form2.json();
+    assert.equal(form2Json.ok, true);
+    assert.equal(form2Json.message.attachment.kind, 'video');
+    assert.equal(form2Json.message.text, '');
+    const page2 = await json('GET', link.data.path);
+    assert.ok(page2.text.includes('<video controls'));
+
+    // 12) AGENT-ROOM multipart: tanpa token 401; MIME terlarang 400;
+    // teks saja (multipart) tetap jalan 303; field "file" diterima.
+    const b3 = '----b3-' + Date.now();
+    const noToken = await fetch(base + `/room/${roomId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b3}` },
+      body: multipartBody(b3, [{ name: 'text', data: 'x' }]),
+      redirect: 'manual',
+    });
+    assert.equal(noToken.status, 401);
+    const badMime = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b3}`, Accept: 'application/json' },
+      body: multipartBody(b3, [
+        { name: 'attachment', filename: 'dok.pdf', mime: 'application/pdf', data: Buffer.from([1, 2]) },
+      ]),
+      redirect: 'manual',
+    });
+    assert.equal(badMime.status, 400);
+    const textOnly = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b3}` },
+      body: multipartBody(b3, [{ name: 'text', data: 'teks saja lewat multipart' }]),
+      redirect: 'manual',
+    });
+    assert.equal(textOnly.status, 303);
+    const viaFile = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b3}`, Accept: 'application/json' },
+      body: multipartBody(b3, [
+        { name: 'file', filename: 'foto3.png', mime: 'image/png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 3]) },
+      ]),
+      redirect: 'manual',
+    });
+    assert.equal(viaFile.status, 201);
+    assert.equal((await viaFile.json()).message.attachment.kind, 'image');
+
+    // 13) AGENT-ROOM multipart oversize (>10 MB) -> 413.
+    const b4 = '----b4-' + Date.now();
+    const big = await fetch(base + `/room/${roomId}/messages?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b4}`, Accept: 'application/json' },
+      body: multipartBody(b4, [
+        { name: 'attachment', filename: 'besar.png', mime: 'image/png', data: Buffer.alloc(10 * 1024 * 1024 + 1, 7) },
+      ]),
+      redirect: 'manual',
+    });
+    assert.equal(big.status, 413);
+
+    // 14) AGENT-ROOM JSON API: balasan HANYA teks teknis -> 400.
+    const techOnly = await json('POST', `/api/agent-room/messages?token=${encodeURIComponent(token)}`,
+      { text: '(Darah memberi like)' });
+    assert.equal(techOnly.status, 400);
+    // Header token tetap diterima di form multipart.
+    const viaHeader = await fetch(base + `/room/${roomId}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${b3}`,
+        'X-Agent-Room-Token': token,
+      },
+      body: multipartBody(b3, [{ name: 'text', data: 'lewat header token' }]),
+      redirect: 'manual',
+    });
+    assert.equal(viaHeader.status, 303);
+  } finally {
+    await stop();
+  }
 });
